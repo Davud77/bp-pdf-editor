@@ -21,7 +21,7 @@ struct ReleaseUpdate: Decodable, Sendable {
     var version: String { tag_name.hasPrefix("v") ? String(tag_name.dropFirst()) : tag_name }
     var pageURL: URL? {
         guard Self.parts(tag_name) != nil else { return nil }
-        return URL(string: "https://github.com/Davud77/BotPlus-PDF-Editor/releases/tag/" + tag_name)
+        return URL(string: "https://github.com/Davud77/bp-pdf-editor/releases/tag/" + tag_name)
     }
     var archive: Asset? {
         assets?.first { $0.name == "BotPlus-PDF-Editor-update.zip" && (1...128*1024*1024).contains($0.size) && Self.assetURL($0.browser_download_url, tag: tag_name) }
@@ -38,7 +38,7 @@ struct ReleaseUpdate: Decodable, Sendable {
         for (x,y) in zip(a,b) where x != y { return x > y }; return false
     }
     static func assetURL(_ url: URL, tag: String) -> Bool {
-        url.scheme == "https" && url.host == "github.com" && url.user == nil && url.password == nil && url.port == nil && url.query == nil && url.fragment == nil && url.path.hasPrefix("/Davud77/BotPlus-PDF-Editor/releases/download/" + tag + "/")
+        url.scheme == "https" && url.host == "github.com" && url.user == nil && url.password == nil && url.port == nil && url.query == nil && url.fragment == nil && url.path.hasPrefix("/Davud77/bp-pdf-editor/releases/download/" + tag + "/")
     }
     static func permittedDownload(_ url: URL) -> Bool {
         url.scheme == "https" && url.user == nil && url.password == nil && url.port == nil && ["github.com","release-assets.githubusercontent.com","objects.githubusercontent.com"].contains(url.host ?? "")
@@ -241,7 +241,7 @@ final class AppUpdateController: ObservableObject {
         task = Task { @MainActor in
             defer { checking = false; task = nil }
             do {
-                var request = URLRequest(url: URL(string: "https://api.github.com/repos/Davud77/BotPlus-PDF-Editor/releases/latest")!)
+                var request = URLRequest(url: URL(string: "https://api.github.com/repos/Davud77/bp-pdf-editor/releases/latest")!)
                 request.timeoutInterval = 20; request.setValue("application/vnd.github+json",forHTTPHeaderField: "Accept"); request.setValue("BotPlusPDFEditor/"+installed,forHTTPHeaderField: "User-Agent")
                 let (data,response) = try await URLSession.shared.data(for: request,delegate: UpdateTransferDelegate(api: true,progress: { _ in }))
                 guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 2*1024*1024 else { throw URLError(.badServerResponse) }

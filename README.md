@@ -10,7 +10,11 @@
 
 Нативный PDF-редактор для macOS и Apple Silicon. Ленточный интерфейс, боковые панели и инструменты аннотаций вдохновлены удобством PDF-XChange Editor. Интерфейс и просмотр построены на SwiftUI, AppKit и Apple PDFKit; исходный текст изменяется через встроенный PDFium; интерфейс переключается между русским и английским языками.
 
-[Скачать актуальный DMG](https://github.com/Davud77/BotPlus-PDF-Editor/releases/latest/download/BotPlus-PDF-Editor.dmg) · [Релизы](https://github.com/Davud77/BotPlus-PDF-Editor/releases) · [Telegram](https://t.me/botplus_pdf) · [English README](README.en.md)
+[Скачать актуальный DMG](https://github.com/Davud77/bp-pdf-editor/releases/latest/download/BotPlus-PDF-Editor.dmg) · [Релизы](https://github.com/Davud77/bp-pdf-editor/releases) · [Telegram](https://t.me/botplus_pdf) · [English README](README.en.md)
+
+## Версия 2.0 (30)
+
+Поиск и замена в PDF, групповое выделение рамкой, таблица свойств, навигация по миниатюрам и новое окно обновлений. [GitHub Release 2.0](https://github.com/Davud77/bp-pdf-editor/releases/tag/v2.0)
 
 ## Версия 1.9.1 (14)
 
@@ -91,7 +95,7 @@ NSHostingView; AppIntents в коде не подключается.
 
 Требуются macOS 14 или новее и Mac с Apple Silicon и Intel (arm64/x86_64).
 
-1. Скачайте `BotPlus-PDF-Editor.dmg` из раздела [Releases](https://github.com/Davud77/BotPlus-PDF-Editor/releases).
+1. Скачайте `BotPlus-PDF-Editor.dmg` из раздела [Releases](https://github.com/Davud77/bp-pdf-editor/releases).
 2. Откройте DMG и перетащите **BotPlus PDF Editor.app** в **Applications**.
 3. Запустите приложение из папки «Программы».
 
@@ -170,7 +174,7 @@ swift Tools/export_app_icon.swift
 
 ## Поддержка
 
-- [GitHub проекта](https://github.com/Davud77/BotPlus-PDF-Editor) — кнопка «Поддержка» во вкладке «Помощь».
+- [GitHub проекта](https://github.com/Davud77/bp-pdf-editor) — кнопка «Поддержка» во вкладке «Помощь».
 - [Telegram: botplus_pdf](https://t.me/botplus_pdf) — кнопка «Телеграм» в той же вкладке.
 
 ## Лицензия

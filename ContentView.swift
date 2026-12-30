@@ -6,14 +6,15 @@ import AppKit
 import PDFKit
 import AVFoundation
 import CoreText
+import CoreImage
 import UniformTypeIdentifiers
 import Combine
 
 private enum BotPlusBrand {
     static let name = "BotPlus PDF Editor"
-    static let version = "1.9.1"
+    static let version = "2.0"
     static let copyright = "© 2026 BotPlus"
-    static let supportURL = URL(string: "https://github.com/Davud77/BotPlus-PDF-Editor")!
+    static let supportURL = URL(string: "https://github.com/Davud77/bp-pdf-editor")!
     static let telegramURL = URL(string: "https://t.me/botplus_pdf")!
 }
 
@@ -96,6 +97,11 @@ private enum RibbonTab: CaseIterable, Identifiable {
     }
 }
 
+private func wheelZoomDelta(_ event: NSEvent) -> CGFloat {
+    let sign: CGFloat = UserDefaults.standard.bool(forKey: "invertWheelZoom") ? 1 : -1
+    return sign * event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.01 : 0.08)
+}
+
 private enum PDFTool: Equatable {
     case distance, perimeter, area, calibration
     case hand, textSelection, selectComments, highlight, underline, strike, typewriter, rectangle, ellipse, cloud, pencil, eraser, line, arrow, callout, note, stamp, link, marquee, snapshot, formText, formCheckbox, formRadio, formChoice, formButton, addText, editText, editContent
@@ -143,7 +149,7 @@ private enum PDFZoomLimits {
     static func clamp(_ value: CGFloat) -> CGFloat { min(maximum,max(minimum,value.isFinite ? value : 1)) }
 }
 
-private enum PageLayout: CaseIterable, Identifiable {
+private enum PageLayout: String, CaseIterable, Identifiable {
     case single, continuous, spread
     var id: Self { self }
     var title: Bilingual {
@@ -190,12 +196,14 @@ private enum WorkspacePanel: String, CaseIterable, Identifiable, Codable {
 }
 
 private enum PanelDock: String, Codable, CaseIterable, Identifiable {
-    case left, right, floating
+    case left, right, top, bottom, floating
     var id: String { rawValue }
     var title: Bilingual {
         switch self {
         case .left: Bilingual(en: "Dock Left", ru: "Закрепить слева")
         case .right: Bilingual(en: "Dock Right", ru: "Закрепить справа")
+        case .top: Bilingual(en: "Dock Top", ru: "Закрепить сверху")
+        case .bottom: Bilingual(en: "Dock Bottom", ru: "Закрепить снизу")
         case .floating: Bilingual(en: "Float", ru: "Плавающее окно")
         }
     }
@@ -248,8 +256,7 @@ private final class PanelWorkspaceModel: NSObject, ObservableObject, NSWindowDel
     @Published private(set) var activeLeft: WorkspacePanel = .thumbnails
     @Published private(set) var activeRight: WorkspacePanel = .properties
     @Published private(set) var isResizing = false
-    private var floatingWindows: [WorkspacePanel: NSPanel] = [:]
-    private var suppressedClose = Set<ObjectIdentifier>()
+    private var floatingWindow: NSPanel?
     private var floatingSyncPending = false
     private var resizeStarts: [WorkspacePanel: CGFloat] = [:]
     private var persistenceWork: DispatchWorkItem?
@@ -280,7 +287,7 @@ private final class PanelWorkspaceModel: NSObject, ObservableObject, NSWindowDel
     }
     func activePanel(on side: PanelDock) -> WorkspacePanel? {
         let candidates = panels(on: side).filter { configuration(for: $0).isExpanded }
-        let preferred = side == .left ? activeLeft : activeRight
+        let preferred = side == .left ? activeLeft : side == .right ? activeRight : candidates.first ?? .thumbnails
         return candidates.contains(preferred) ? preferred : candidates.first
     }
     func select(_ panel: WorkspacePanel) {
@@ -289,7 +296,7 @@ private final class PanelWorkspaceModel: NSObject, ObservableObject, NSWindowDel
         if config.dock == .right { activeRight = panel }
         var next = configurations
         let sharedWidth = activePanel(on: config.dock).map { configuration(for: $0).width } ?? config.width
-        for candidate in WorkspacePanel.allCases where configuration(for: candidate).dock == config.dock && config.dock != .floating {
+        for candidate in WorkspacePanel.allCases where configuration(for: candidate).dock == config.dock {
             next[candidate]?.width = sharedWidth
             next[candidate]?.isExpanded = candidate == panel
         }
@@ -298,7 +305,7 @@ private final class PanelWorkspaceModel: NSObject, ObservableObject, NSWindowDel
     }
     func toggleDrawer(_ panel: WorkspacePanel) {
         let config = configuration(for: panel)
-        if config.dock == .floating { floatingWindows[panel]?.makeKeyAndOrderFront(nil); return }
+        if config.dock == .floating { select(panel); floatingWindow?.makeKeyAndOrderFront(nil); return }
         if activePanel(on: config.dock) == panel && config.isExpanded {
             update(panel) { $0.isExpanded = false }
         } else { select(panel) }
@@ -314,15 +321,23 @@ private final class PanelWorkspaceModel: NSObject, ObservableObject, NSWindowDel
     }
     func setPinned(_ pinned: Bool, for panel: WorkspacePanel) { update(panel) { $0.isPinned = pinned; $0.isExpanded = true } }
     func setVisible(_ visible: Bool, for panel: WorkspacePanel) {
+        let side = configuration(for: panel).dock
+        let replace = !visible && activePanel(on: side) == panel
         update(panel) { $0.isVisible = visible; $0.isExpanded = visible }
         if visible { select(panel) }
+        else if replace, let next = panels(on: side).first { select(next) }
     }
     func setDock(_ dock: PanelDock, for panel: WorkspacePanel) {
+        let old = configuration(for: panel).dock
+        let replace = old != dock && activePanel(on: old) == panel
+        let shared = activePanel(on: dock).map { configuration(for: $0).width }
         update(panel) {
             if dock == .floating && $0.dock != .floating { $0.lastDock = $0.dock }
             if dock != .floating { $0.lastDock = dock }
+            if let shared { $0.width = shared }
             $0.dock = dock; $0.isExpanded = true; $0.isVisible = true
         }
+        if replace, let next = panels(on: old).first { select(next) }
         select(panel)
     }
     func setWidth(_ width: CGFloat, for panel: WorkspacePanel) {
@@ -363,54 +378,130 @@ private final class PanelWorkspaceModel: NSObject, ObservableObject, NSWindowDel
             guard let manager else { return }; self.applyFloatingWindows(manager: manager)
         }
     }
-    private func applyFloatingWindows(manager: DocumentManager) {
-        for panel in WorkspacePanel.allCases {
-            let config = configuration(for: panel)
-            if config.isVisible && config.dock == .floating {
-                if let window = floatingWindows[panel] {
-                    if window.title != manager.text(panel.title) { window.title = manager.text(panel.title) }
-                    if window.appearance?.name != manager.theme.appearance?.name { window.appearance = manager.theme.appearance }
-                    continue
-                }
-                let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: config.width, height: 420),
-                                     styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
-                window.title = manager.text(panel.title)
-                window.appearance = manager.theme.appearance
-                window.isReleasedWhenClosed = false; window.isFloatingPanel = true; window.level = .floating
-                window.minSize = NSSize(width: 200, height: 180); window.maxSize = NSSize(width: 600, height: 1600)
-                window.delegate = self
-                window.contentView = NSHostingView(rootView: FloatingPanelContents(panel: panel, panels: self, manager: manager))
-                window.setFrameAutosaveName("BotPlusPDFEditor.\(panel.rawValue).floating")
-                floatingWindows[panel] = window; window.makeKeyAndOrderFront(nil)
-            } else if let window = floatingWindows[panel] {
-                suppressedClose.insert(ObjectIdentifier(window)); floatingWindows[panel] = nil; window.close()
+    weak var workspace: NSView?
+    @Published var dragging: WorkspacePanel?
+    @Published var preview: PanelDock?
+    private var dropPoint: CGPoint?
+    private var trackingWindow = false
+
+    static func edge(at point: CGPoint, in box: CGRect) -> PanelDock? {
+        guard box.insetBy(dx: -16, dy: -16).contains(point) else { return nil }
+        let distances: [(PanelDock, CGFloat)] = [
+            (.left, abs(point.x-box.minX)), (.right, abs(point.x-box.maxX)),
+            (.top, abs(point.y-box.maxY)), (.bottom, abs(point.y-box.minY))
+        ]
+        guard let nearest = distances.min(by: { $0.1 < $1.1 }), nearest.1 <= 58 else { return nil }
+        return nearest.0
+    }
+
+    func track(_ panel: WorkspacePanel) {
+        guard let workspace, let window = workspace.window else { return }
+        let rect = window.convertToScreen(workspace.convert(workspace.bounds, to: nil))
+        if dragging != panel { dragging = panel }
+        let edge = Self.edge(at: NSEvent.mouseLocation, in: rect)
+        if preview != edge { preview = edge }
+    }
+
+    func finishDrag(group: Bool = false) {
+        guard let panel = dragging else { return }
+        let edge = preview
+        dragging = nil
+        preview = nil
+        if let edge {
+            if group {
+                for tab in panels(on: .floating) { setDock(edge, for: tab) }
+                select(panel)
+            } else { setDock(edge, for: panel) }
+        } else if !group {
+            dropPoint = NSEvent.mouseLocation
+            setDock(.floating, for: panel)
+            if let window = floatingWindow { position(window) }
+        }
+    }
+
+    private func position(_ window: NSPanel) {
+        guard let point = dropPoint else { return }
+        dropPoint = nil
+        var frame = window.frame
+        frame.origin = CGPoint(x: point.x - min(90, frame.width/2), y: point.y + 32 - frame.height)
+        let screen = NSScreen.screens.first { $0.frame.contains(point) }
+        window.setFrame(window.constrainFrameRect(frame, to: screen), display: true)
+    }
+
+    func windowWillMove(_ notification: Notification) {
+        guard !trackingWindow, NSEvent.pressedMouseButtons & 1 != 0,
+              let window = notification.object as? NSPanel, window === floatingWindow,
+              let panel = activePanel(on: .floating) else { return }
+        trackingWindow = true
+        let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] timer in
+            let done = MainActor.assumeIsolated {
+                guard let self, self.trackingWindow else { return true }
+                self.track(panel)
+                guard NSEvent.pressedMouseButtons & 1 == 0 else { return false }
+                self.trackingWindow = false
+                self.finishDrag(group: true)
+                return true
             }
+            if done { timer.invalidate() }
         }
+        RunLoop.main.add(timer, forMode: .common)
     }
+
+    private func applyFloatingWindows(manager: DocumentManager) {
+        guard let panel = activePanel(on: .floating) else {
+            trackingWindow = false
+            floatingWindow?.delegate = nil
+            floatingWindow?.close()
+            floatingWindow = nil
+            return
+        }
+        if floatingWindow == nil {
+            let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: configuration(for: panel).width, height: 420),
+                                 styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.isFloatingPanel = true
+            window.level = .floating
+            window.minSize = NSSize(width: 200, height: 180)
+            window.maxSize = NSSize(width: 900, height: 1600)
+            window.contentView = NSHostingView(rootView: FloatingPanelContents(panels: self, manager: manager))
+            window.center()
+            window.setFrameAutosaveName("BotPlusPDFEditor.floatingTabs")
+            floatingWindow = window
+            window.delegate = self
+        }
+        guard let window = floatingWindow else { return }
+        window.title = manager.text(panel.title)
+        window.appearance = manager.theme.appearance
+        position(window)
+        if !window.isVisible { window.makeKeyAndOrderFront(nil) }
+    }
+
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow else { return }
-        if suppressedClose.remove(ObjectIdentifier(window)) != nil { return }
-        guard let panel = floatingWindows.first(where: { $0.value === window })?.key else { return }
-        floatingWindows[panel] = nil
-        DispatchQueue.main.async { [weak self] in
-            guard let self,self.configuration(for: panel).dock == .floating else { return }
-            self.setDock(self.configuration(for: panel).lastDock,for: panel)
-        }
+        guard let window = notification.object as? NSPanel, window === floatingWindow else { return }
+        floatingWindow = nil
+        trackingWindow = false
+        dragging = nil
+        preview = nil
+        for panel in panels(on: .floating) { setDock(configuration(for: panel).lastDock, for: panel) }
     }
-    func windowDidResize(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow,
-              let panel = floatingWindows.first(where: { $0.value === window })?.key else { return }
-        DispatchQueue.main.async { [weak self,weak window] in
-            guard let self,let window,self.floatingWindows[panel] === window else { return }
-            self.setWidth(window.frame.width,for: panel)
-        }
-    }
+
 }
 
 @MainActor
 private final class SharedPDFDocument: ObservableObject {
     let id = UUID()
-    @Published var url: URL { didSet { accessLease = FileAccessLease(url) } }
+    struct DiskVersion: Equatable {
+        let inode: UInt64, size: UInt64, modified: Date
+        init?(_ url: URL) {
+            guard let a = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let n = a[.systemFileNumber] as? NSNumber, let bytes = a[.size] as? NSNumber,
+                  let date = a[.modificationDate] as? Date else { return nil }
+            inode = n.uint64Value; size = bytes.uint64Value; modified = date
+        }
+    }
+    var diskVersion: DiskVersion?
+    var externallyChanged: Bool { diskVersion != DiskVersion(url) }
+    @Published var url: URL { didSet { accessLease = FileAccessLease(url); diskVersion = DiskVersion(url) } }
     private var accessLease: FileAccessLease
     @Published var document: PDFDocument
     @Published var isUntitled = false
@@ -421,7 +512,7 @@ private final class SharedPDFDocument: ObservableObject {
     var historyGroup = "", historyDate = Date.distantPast
     var recoveredFilename: String?, rootSourceData: Data?
     var streamIdentity: ObjectIdentifier?, streamPages: [ObjectIdentifier] = [], streamRoot: Int?
-    init(url: URL,document: PDFDocument) { self.url = url; self.document = document; accessLease = FileAccessLease(url); savedStamp = PDFDocumentState.stamp(document) }
+    init(url: URL,document: PDFDocument) { self.url = url; self.document = document; accessLease = FileAccessLease(url); diskVersion = DiskVersion(url); savedStamp = PDFDocumentState.stamp(document) }
     var hasChanges: Bool { isUntitled || revision != savedRevision || savedStamp != PDFDocumentState.stamp(document) }
 }
 @MainActor
@@ -432,7 +523,7 @@ private final class PDFDocumentItem: ObservableObject, Identifiable {
     @Published var zoom: CGFloat = 1
     @Published var selectedPages = Set<Int>()
     var thumbnailAnchor: Int?
-    struct Snapshot { let data: Data; let page: Int; let zoom: CGFloat; let bookmarks: [PDFBookmarkStore.Record]? }
+    struct Snapshot { let data: Data; let page: Int; let zoom: CGFloat; let bookmarks: [PDFBookmarkStore.Record]?; var drawingID: String? = nil }
     var url: URL { get { store.url } set { store.url = newValue } }
     var document: PDFDocument { get { store.document } set { store.document = newValue } }
     var isUntitled: Bool { get { store.isUntitled } set { store.isUntitled = newValue } }
@@ -480,8 +571,12 @@ private final class DocumentManager: ObservableObject {
     @Published var graphicMarkRequest: PDFGraphicMarkRequest?
     @Published var pageWorkflowRequest: PDFPageWorkflowRequest?
     var afterPageWorkflowDismiss: (() -> Void)?
-    @Published var snapshotDPI = 150
-    @Published var snapshotTransparent = false
+    @Published var snapshotDPI = UserDefaults.standard.object(forKey: "BotPlus.snapshotDPI") as? Int ?? 150 {
+        didSet { UserDefaults.standard.set(snapshotDPI, forKey: "BotPlus.snapshotDPI") }
+    }
+    @Published var snapshotTransparent = UserDefaults.standard.object(forKey: "BotPlus.snapshotTransparent") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(snapshotTransparent, forKey: "BotPlus.snapshotTransparent") }
+    }
     @Published var snapshotImage: NSImage?
     var snapshotPNG: Data?
     @Published var isSpacingPresented = false
@@ -555,8 +650,9 @@ private final class DocumentManager: ObservableObject {
 
     @Published private(set) var documents: [PDFDocumentItem] = [] { didSet { observeDocuments() } }
     @Published var selectedID: UUID?
-    @Published var language: AppLanguage = .ru {
+    @Published var language = AppLanguage(rawValue: UserDefaults.standard.string(forKey: "BotPlus.language") ?? "") ?? .ru {
         didSet {
+            UserDefaults.standard.set(language.rawValue, forKey: "BotPlus.language")
             if let parentManager,parentManager.language != language { parentManager.language = language }
             if let splitManager,splitManager.language != language { splitManager.language = language }
         }
@@ -568,7 +664,17 @@ private final class DocumentManager: ObservableObject {
             if let splitManager,splitManager.theme != theme { splitManager.theme = theme }
         }
     }
-    @Published var thumbnailZoom = 1.0
+    @Published var thumbnailColumns = max(1, UserDefaults.standard.integer(forKey: "BotPlus.thumbnailColumns")) {
+        didSet { UserDefaults.standard.set(thumbnailColumns, forKey: "BotPlus.thumbnailColumns") }
+    }
+    @Published var thumbnailLimit = 4
+    @Published var thumbnailViewports: [Int:CGRect] = [:]
+    var panThumbnail: ((Int, CGPoint) -> Void)?
+    func stepColumns(_ step: Int) {
+        let current = min(thumbnailColumns, thumbnailLimit)
+        let next = min(thumbnailLimit, max(1, current + step))
+        if next != current { thumbnailColumns = next }
+    }
     @Published var thumbnailGestureActive = false
     var thumbnailGestureOwner: UUID?
     private var embeddedTextDocument: ObjectIdentifier?
@@ -583,11 +689,24 @@ private final class DocumentManager: ObservableObject {
     lazy var speech = AVSpeechSynthesizer()
     @Published var tab: RibbonTab = .home
     @Published var tool: PDFTool = .hand
-    @Published var layout: PageLayout = .continuous
-    @Published var rulersVisible = false
-    @Published var engineeringSnap = true
-    @Published var engineeringUnit = EngineeringUnit.m
-    @Published var rulerUnit: RulerUnit = .millimeters
+    @Published var layout = PageLayout(rawValue: UserDefaults.standard.string(forKey: "BotPlus.layout") ?? "") ?? .continuous {
+        didSet { UserDefaults.standard.set(layout.rawValue, forKey: "BotPlus.layout") }
+    }
+    @Published var gridVisible = UserDefaults.standard.object(forKey: "BotPlus.gridVisible") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(gridVisible, forKey: "BotPlus.gridVisible") }
+    }
+    @Published var rulersVisible = UserDefaults.standard.object(forKey: "BotPlus.rulersVisible") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(rulersVisible, forKey: "BotPlus.rulersVisible") }
+    }
+    @Published var engineeringSnap = UserDefaults.standard.object(forKey: "BotPlus.engineeringSnap") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(engineeringSnap, forKey: "BotPlus.engineeringSnap") }
+    }
+    @Published var engineeringUnit = EngineeringUnit(rawValue: UserDefaults.standard.string(forKey: "BotPlus.engineeringUnit") ?? "") ?? .m {
+        didSet { UserDefaults.standard.set(engineeringUnit.rawValue, forKey: "BotPlus.engineeringUnit") }
+    }
+    @Published var rulerUnit = RulerUnit(rawValue: UserDefaults.standard.string(forKey: "BotPlus.rulerUnit") ?? "") ?? .millimeters {
+        didSet { UserDefaults.standard.set(rulerUnit.rawValue, forKey: "BotPlus.rulerUnit") }
+    }
     let viewport = ViewportState()
     let textProperties = PDFTextPropertiesModel()
     let contentProperties = PDFContentPropertiesModel()
@@ -602,6 +721,7 @@ private final class DocumentManager: ObservableObject {
     @Published var textBorderEnabled = true
     @Published var selectedAnnotation: PDFAnnotation?
     @Published var selectedAnnotationCount = 0
+    @Published var selectedFieldCount = 0
     @Published var selectedContent: PDFSourceSession.ContentObject?
     @Published var pageText = "1"
     @Published var searchText = "" { didSet { if searchText != oldValue { clearSearch() } } }
@@ -614,6 +734,10 @@ private final class DocumentManager: ObservableObject {
     }
     @Published var searchMatches: [SearchMatch] = []
     @Published var searchMatchID: Int?
+    @Published var replacementText = ""
+    @Published var replacingMatches = false
+    @Published var replacementStatus = ""
+    var replaceMatches: ((Bool) async -> Void)?
     @Published var searchRunning = false
     @Published var searchCompleted = false
     @Published var searchNavigationID = 0
@@ -626,6 +750,7 @@ private final class DocumentManager: ObservableObject {
         return searchMatches.first { $0.id == searchMatchID }?.selection
     }
     func clearSearch() {
+        replacementStatus = ""
         searchGeneration &+= 1; searchTask?.cancel(); searchTask = nil
         searchMatches = []; searchMatchID = nil; searchRunning = false; searchCompleted = false
         searchDocument = nil; searchRevision = -1
@@ -688,6 +813,8 @@ private final class DocumentManager: ObservableObject {
     var rulerMetrics: RulerMetrics { get { viewport.metrics } set { viewport.metrics = newValue } }
     var finishSourceEditing: (() -> Bool)?
     var isClosingTabs = false
+    var reloadTransferredPages: ((PDFDocumentItem) -> Void)?
+    var directNavigation: ((ViewerCommand) -> Bool)?
     var captureNavigation: (() -> Void)?
     @Published var isAboutPresented = false
 
@@ -713,7 +840,9 @@ private final class DocumentManager: ObservableObject {
 
     func openAsync(_ url: URL) {
         guard url.pathExtension.lowercased() == "pdf" else { say("Please choose a PDF file.","Выберите файл PDF."); return }
-        if let existing = documents.first(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) { recent.remember(url); select(existing.id); return }
+        if documents.contains(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) {
+            open(url); return
+        }
         guard finishSourceEditing?() != false else { return }
         let path = url.standardizedFileURL.path
         guard openingPaths.insert(path).inserted else { return }
@@ -723,7 +852,7 @@ private final class DocumentManager: ObservableObject {
             let lease = FileAccessLease(url)
             defer { _ = lease; openingPaths.remove(path); loadingFiles -= 1 }
             do {
-                let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: url,options: .mappedIfSafe) }.value
+                let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: url) }.value
                 guard let document = PDFDocument(data: data) else { throw PDFSourceError.document }
                 AnnotationMetadata.restore(document)
                 let item = PDFDocumentItem(url: url,document: document,preserveStreams: true)
@@ -737,18 +866,37 @@ private final class DocumentManager: ObservableObject {
     func open(_ url: URL) {
         guard url.pathExtension.lowercased() == "pdf" else { say("Please choose a PDF file.", "Выберите файл PDF."); return }
         if let existing = documents.first(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) {
-            recent.remember(url); select(existing.id); return
+            recent.remember(url); select(existing.id)
+            guard selected === existing, existing.store.externallyChanged else { return }
+            guard !existing.store.hasChanges, !textProperties.active, !contentProperties.active else {
+                say("File changed on disk. Save your edits as a copy.","Файл изменён на диске. Сохраните свои правки через «Сохранить как»."); return
+            }
+            let version = SharedPDFDocument.DiskVersion(url)
+            guard let bytes = try? Data(contentsOf: url), let pdf = PDFDocument(data: bytes),
+                  pdf.pageCount > 0, !pdf.isLocked, version == SharedPDFDocument.DiskVersion(url) else {
+                say("Cannot reload PDF.","Не удалось обновить PDF."); return
+            }
+            AnnotationMetadata.restore(pdf)
+            existing.document = pdf; existing.enableStreamPreservation()
+            existing.store.diskVersion = version; existing.store.revision += 1
+            existing.store.savedRevision = existing.store.revision
+            existing.store.savedStamp = PDFDocumentState.stamp(pdf)
+            existing.undoHistory = []; existing.redoHistory = []; existing.navigation.reset()
+            selectedAnnotation = nil; selectedContent = nil; selectedOutline = nil; clearSearch()
+            existing.pageIndex = min(existing.pageIndex,pdf.pageCount-1)
+            pageText = String(existing.pageIndex+1)
+            seedSerializedData(bytes,item: existing); refreshPresentation(); return
         }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        guard let document = PDFDocument(url: url) else { say("The PDF could not be opened.", "Не удалось открыть PDF-файл."); return }
+        guard let bytes = try? Data(contentsOf: url), let document = PDFDocument(data: bytes) else { say("The PDF could not be opened.", "Не удалось открыть PDF-файл."); return }
         AnnotationMetadata.restore(document)
         let item = PDFDocumentItem(url: url, document: document,preserveStreams: true)
         documents.append(item)
         AppDiagnostics.record("document_open pages=\(document.pageCount)")
         recent.remember(url)
         select(item.id)
-        if let data = try? Data(contentsOf: url,options: .mappedIfSafe) { seedSerializedData(data,item: item) }
+        seedSerializedData(bytes,item: item)
     }
 
     func select(_ id: UUID) {
@@ -795,7 +943,12 @@ private final class DocumentManager: ObservableObject {
         serializedBytes = data.count <= 64*1024*1024 ? data : nil
     }
     func refreshPresentation() { command = .refresh; commandIndex &+= 1 }
-    func send(_ next: ViewerCommand) { if next == .refresh { contentRevision &+= 1 }; command = next; commandIndex &+= 1 }
+    func send(_ next: ViewerCommand) {
+        switch next {
+        case .page, .history: if directNavigation?(next) == true { return }
+        default: break
+        }
+        if next == .refresh { contentRevision &+= 1 }; command = next; commandIndex &+= 1 }
     func navigate(to index: Int) {
         guard finishSourceEditing?() != false else { return }
         guard let selected, selected.pageCount > 0 else { return }
@@ -813,7 +966,10 @@ private final class DocumentManager: ObservableObject {
         guard finishSourceEditing?() != false else { return }
         guard let selected else { say("Open a PDF first.", "Сначала откройте PDF-файл."); return }
         if selected.isUntitled { saveDocumentAs(); return }
-        do { try PDFDocumentSerializer.write(try serializedData(selected),to: selected.url); selected.store.savedRevision = selected.store.revision; selected.store.savedStamp = PDFDocumentState.stamp(selected.document); recent.remember(selected.url) }
+        guard !selected.store.externallyChanged else {
+            say("File changed on disk. Use Save As.","Файл изменён на диске. Используйте «Сохранить как»."); return
+        }
+        do { try PDFDocumentSerializer.write(try serializedData(selected),to: selected.url); selected.store.diskVersion = .init(selected.url); selected.store.savedRevision = selected.store.revision; selected.store.savedStamp = PDFDocumentState.stamp(selected.document); recent.remember(selected.url) }
         catch { AppDiagnostics.error("document_save", error); say("Could not save the PDF.","Не удалось сохранить PDF-файл.") }
     }
     func saveDocumentAs() {
@@ -847,6 +1003,7 @@ private final class DocumentManager: ObservableObject {
                 } else { say("Could not create the logs folder.","Не удалось создать папку логов.") }
                 return
             }
+            if id == "toggleGrid" { gridVisible.toggle(); return }
             if id == "search" { panels.select(.search); return }
             if id == "license" { isLicensePresented = true; return }
             if id == "updates" { checkUpdates(); return }
@@ -870,7 +1027,7 @@ private final class DocumentManager: ObservableObject {
         case .saveAs: saveDocumentAs()
         case .close: if let selected { closeTabs([selected.id]) }
         case .print: printDocument()
-        case .settings: tab = .help
+        case .settings: isSpacingPresented = true
         case .tool(let next):
             guard finishSourceEditing?() != false else { return }
             if next == .snapshot {
@@ -1116,7 +1273,7 @@ private extension DocumentManager {
         switch action {
         case .copy: command = "copy"
         case .cut: command = "cut"
-        case .paste: command = "paste"
+        case .paste: if NSPasteboard.general.availableType(from: [.png,.tiff]) != nil { return nil }; command = "paste"
         case .deleteSelection: command = "delete"
         default: return nil
         }
@@ -1145,8 +1302,8 @@ private extension DocumentManager {
         case .next,.last: return item.pageIndex+1 < item.pageCount
         case .deletePage: return editable && item.pageCount > 1
         case .print: return item.document.allowsPrinting
-        case .copy: return item.document.allowsCopying && (selectedAnnotation != nil || contentProperties.active || hasTextSelection || textProperties.active)
-        case .cut,.deleteSelection: return (editable && (contentProperties.active || textProperties.active)) || (commenting && selectedAnnotation != nil)
+        case .copy: return item.document.allowsCopying && (selectedFieldCount > 0 || selectedAnnotation != nil || contentProperties.active || hasTextSelection || textProperties.active)
+        case .cut,.deleteSelection: return (editable && (selectedFieldCount > 0 || contentProperties.active || textProperties.active)) || (commenting && selectedAnnotation != nil)
         case .paste: return editable && clipboardAvailable
         case .highlight,.underline: return commenting
         case .tool(let tool):
@@ -1160,9 +1317,8 @@ private extension DocumentManager {
         default: return true
         }
     }
-    func refreshClipboard() {
-        let board = NSPasteboard.general
-        let available = board.availableType(from: [ObjectClipboard.contentObject,ObjectClipboard.annotations,ObjectClipboard.sourceText,.string]) != nil
+    func refreshClipboard(board: NSPasteboard = .general) {
+        let available = board.availableType(from: [ObjectClipboard.contentObject,ObjectClipboard.annotations,ObjectClipboard.sourceText,.string,.png,.tiff]) != nil
         if clipboardAvailable != available { clipboardAvailable = available }
     }
 }
@@ -1367,7 +1523,7 @@ private final class BotPlusAppDelegate: NSObject, NSApplicationDelegate, NSMenuI
 
     private func showWorkspace() {
         if workspace == nil {
-            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1380, height: 880),
+            let window = EditorWindow(contentRect: CGRect(x: 0, y: 0, width: 1380, height: 880),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered, defer: false)
             window.title = BotPlusBrand.name
@@ -1463,7 +1619,7 @@ private final class BotPlusAppDelegate: NSObject, NSApplicationDelegate, NSMenuI
             switch action {
             case .copy: thumbnails.performThumbnailCommand("copy"); return
             case .cut: thumbnails.performThumbnailCommand("cut"); return
-            case .paste: thumbnails.performThumbnailCommand("paste"); return
+            case .paste where NSPasteboard.general.availableType(from: [.png,.tiff]) == nil: thumbnails.performThumbnailCommand("paste"); return
             default: break
             }
         }
@@ -1489,7 +1645,7 @@ private final class BotPlusAppDelegate: NSObject, NSApplicationDelegate, NSMenuI
             switch action {
             case .copy: return thumbnails.canPerformThumbnailCommand("copy")
             case .cut: return thumbnails.canPerformThumbnailCommand("cut")
-            case .paste: return thumbnails.canPerformThumbnailCommand("paste")
+            case .paste where NSPasteboard.general.availableType(from: [.png,.tiff]) == nil: return thumbnails.canPerformThumbnailCommand("paste")
             default: break
             }
         }
@@ -1576,6 +1732,68 @@ private struct WindowTitleSynchronizer: NSViewRepresentable {
     }
 }
 
+@MainActor
+private final class EditorWindow: NSWindow {
+    weak var titleRegion: NSView?
+    private var restoreFrame: NSRect?
+
+    private func toggleFill() {
+        guard !styleMask.contains(.fullScreen), let screen = screen ?? NSScreen.main else { return }
+        let available = screen.visibleFrame
+        if frame == available {
+            let previous = restoreFrame ?? available.insetBy(dx: available.width * 0.1, dy: available.height * 0.1)
+            restoreFrame = nil
+            setFrame(constrainFrameRect(previous, to: screen), display: true)
+        } else {
+            restoreFrame = frame
+            setFrame(available, display: true)
+        }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, event.clickCount == 2,
+           attachedSheet == nil, let region = titleRegion, region.window === self,
+           region.bounds.contains(region.convert(event.locationInWindow, from: nil)) {
+            toggleFill()
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override func displayIfNeeded() {
+        alignWindowButtons()
+        super.displayIfNeeded()
+    }
+
+    func alignWindowButtons() {
+        guard !styleMask.contains(.fullScreen), let region = titleRegion, region.window === self,
+              region.bounds.height > 0 else { return }
+        let centerY = region.convert(region.bounds, to: nil).midY
+        let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        for kind in kinds {
+            guard let button = standardWindowButton(kind), let parent = button.superview else { continue }
+            let y = parent.convert(NSPoint(x: 0, y: centerY), from: nil).y - button.frame.height / 2
+            if abs(button.frame.minY - y) > 0.01 {
+                button.setFrameOrigin(NSPoint(x: button.frame.minX, y: y))
+            }
+        }
+    }
+}
+
+private struct WindowTitleRegion: NSViewRepresentable {
+    final class Region: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            (window as? EditorWindow)?.titleRegion = self
+        }
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 1 { window?.performDrag(with: event) }
+        }
+    }
+    func makeNSView(context: Context) -> Region { Region() }
+    func updateNSView(_ view: Region, context: Context) {}
+}
+
 private struct WindowChromeConfigurator: NSViewRepresentable {
     let theme: AppTheme
     func makeNSView(context: Context) -> WindowChromeView {
@@ -1632,11 +1850,97 @@ private struct AboutDialog: View {
     }
 }
 
+@MainActor
+private final class QuickAccess: ObservableObject {
+    static let shared = QuickAccess()
+    private let defaults: UserDefaults
+    private let key = "BotPlus.quickAccess"
+    private let builtIn: Set<String> = ["open","save","print","undo","redo","historyBack","historyForward"]
+    private let catalog: [String:RibbonCommand]
+    @Published private(set) var ids: [String]
+    var commands: [RibbonCommand] { ids.compactMap { catalog[$0] } }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let all = RibbonTab.allCases.flatMap { RibbonView.groups(for: $0) }.flatMap(\.commands)
+        let available = Dictionary(all.map { ($0.id,$0) },uniquingKeysWith: { first,_ in first })
+        catalog = available
+        var seen = builtIn
+        ids = (defaults.stringArray(forKey: key) ?? []).filter { available[$0] != nil && seen.insert($0).inserted }
+    }
+    func isFixed(_ id: String) -> Bool { builtIn.contains(id) }
+    func toggle(_ id: String) {
+        guard !isFixed(id), catalog[id] != nil else { return }
+        if ids.contains(id) { ids.removeAll { $0 == id } } else { ids.append(id) }
+        defaults.set(ids,forKey: key)
+    }
+}
+
+private struct RibbonContext: ViewModifier {
+    let commands: [RibbonCommand]
+    @ObservedObject var manager: DocumentManager
+    @ObservedObject private var access = QuickAccess.shared
+    func body(content: Content) -> some View {
+        let ru = manager.language == .ru
+        return content.contentShape(Rectangle()).contextMenu {
+            ForEach(commands) { command in
+                let pinned = access.ids.contains(command.id)
+                let title = pinned ? (ru ? "Убрать из быстрого доступа" : "Remove from Quick Access")
+                                   : (ru ? "Добавить в быстрый доступ" : "Add to Quick Access")
+                Button { access.toggle(command.id) } label: {
+                    Label(commands.count == 1 ? title : title + " — " + manager.text(command.title),
+                          systemImage: pinned ? "pin.slash" : "pin")
+                }.disabled(access.isFixed(command.id))
+            }
+            Divider()
+            Button { manager.isRibbonCustomizationPresented = true } label: {
+                Label(ru ? "Настройки ленты…" : "Customize Ribbon…",systemImage: "slider.horizontal.3")
+            }
+        }
+    }
+}
+
+private struct PinnedCommands: View {
+    @ObservedObject var manager: DocumentManager
+    @ObservedObject private var access = QuickAccess.shared
+    @ViewBuilder private func button(_ command: RibbonCommand) -> some View {
+        switch command.action {
+        case .themePicker: ThemeMenuButton(manager: manager,command: command,small: true)
+        case .languagePicker: LanguageMenuButton(manager: manager,command: command,small: true)
+        case .panels: PanelsMenuButton(manager: manager,command: command,small: true)
+        default:
+            QuickIcon(command.title.en,command.title.ru,command.symbol,language: manager.language) {
+                if case .tool(.snapshot) = command.action { manager.send(.feature("snapshotVisible")) }
+                else { manager.perform(command.action) }
+            }.disabled(!manager.canPerform(command.action))
+        }
+    }
+    var body: some View {
+        if !access.ids.isEmpty {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal,showsIndicators: false) {
+                    HStack(spacing: 3) {
+                        ForEach(access.commands) { command in
+                            button(command).frame(width: 26,height: 26)
+                                .modifier(RibbonHover())
+                                .modifier(RibbonContext(commands: [command],manager: manager))
+                                .id(command.id)
+                        }
+                    }
+                }
+                .frame(width: min(171,CGFloat(access.ids.count)*29-3),height: 26)
+                .onChange(of: access.ids) { _, ids in
+                    if let last = ids.last { proxy.scrollTo(last,anchor: .trailing) }
+                }
+            }
+        }
+    }
+}
+
 private struct QuickBar: View {
     @ObservedObject var manager: DocumentManager
     var body: some View {
         ZStack {
-            Text(manager.title).font(.system(size: 12, weight: .medium)).lineLimit(1).frame(maxWidth: 440).frame(maxWidth: .infinity)
             HStack(spacing: 5) {
                 Color.clear.frame(width: 78, height: 1)
                 AppIconPreviewView().frame(width: 22, height: 22).clipShape(RoundedRectangle(cornerRadius: 4)).padding(.horizontal, 2)
@@ -1648,7 +1952,12 @@ private struct QuickBar: View {
                 quick("Redo", "Повторить", "arrow.uturn.forward", .feature("redo"))
                 quick("Back", "Назад", "chevron.left", .feature("historyBack"))
                 quick("Forward", "Вперёд", "chevron.right", .feature("historyForward"))
-                Spacer(minLength: 8)
+                PinnedCommands(manager: manager)
+                WindowTitleRegion().frame(minWidth: 8, maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay {
+                        Text(manager.title).font(.system(size: 12,weight: .medium)).lineLimit(1)
+                            .truncationMode(.middle).allowsHitTesting(false)
+                    }
                 HStack(spacing: 6) {
                     SystemSymbolImage(name: "magnifyingglass").foregroundStyle(Palette.muted)
                     TextField(manager.language == .ru ? "Поиск / Быстрый поиск…" : "Search / Quick Search…", text: $manager.searchText, onCommit: { manager.runSearch() })
@@ -1781,9 +2090,9 @@ private struct RibbonView: View {
             ])]
         case .home:
             return [
-                RibbonGroupSpec("tools", "Tools", "Инструменты", [tool("hand", "Hand", "Рука", "hand.raised", .hand), tool("text", "Select Text", "Выделить текст", "text.cursor", .textSelection), tool("selectComments", "Select Comments", "Выделить комментарии", "cursorarrow", .selectComments), tool("snapshot", "Snapshot", "Снимок", "camera.viewfinder", .snapshot)]),
+                RibbonGroupSpec("tools", "Tools", "Инструменты", [tool("hand", "Hand", "Рука", "hand.raised", .hand), tool("text", "Select Text", "Выделить текст", "text.cursor", .textSelection), tool("selectComments", "Select Comments", "Выделить комментарии", "cursorarrow", .selectComments), tool("snapshot", "Snapshot", "Снимок", "camera.viewfinder", .snapshot), RibbonCommand("pasteObject", "Paste", "Вставить", "doc.on.clipboard", .paste), RibbonCommand("cutObject", "Cut", "Вырезать", "scissors", .cut), RibbonCommand("copyObject", "Copy", "Копировать", "doc.on.doc", .copy)]),
                 RibbonGroupSpec("view", "View", "Вид", [RibbonCommand("zoomOut", "Zoom Out", "Уменьшить", "minus.magnifyingglass", .zoomOut), RibbonCommand("actual", "Actual Size 1:1", "Реальный размер 1:1", "1.magnifyingglass", .actualSize), RibbonCommand("zoomIn", "Zoom In", "Увеличить", "plus.magnifyingglass", .zoomIn), RibbonCommand("fitWidth", "Fit Width", "По ширине", "arrow.left.and.right", .fitWidth), RibbonCommand("rotateLeft", "Rotate 90° CCW", "Повернуть на 90° влево", "rotate.left", .rotateLeft), RibbonCommand("rotateRight", "Rotate 90° CW", "Повернуть на 90° вправо", "rotate.right", .rotateRight)]),
-                RibbonGroupSpec("objects", "Objects", "Объекты", [tool("addText", "Add Text", "Добавить текст", "text.badge.plus", .addText), tool("editText", "Edit PDF Text", "Редактировать текст", "character.cursor.ibeam", .editText), tool("editContent", "Content Editor", "Редактор содержимого", "cursorarrow.square", .editContent), RibbonCommand("pasteObject", "Paste", "Вставить", "doc.on.clipboard", .paste), RibbonCommand("copyObject", "Copy", "Копировать", "doc.on.doc", .copy), RibbonCommand("cutObject", "Cut", "Вырезать", "scissors", .cut), RibbonCommand("deleteObject", "Delete", "Удалить", "trash", .deleteSelection), cmd("addImage", "Add Image", "Добавить изображение", "photo.badge.plus")]),
+                RibbonGroupSpec("objects", "Objects", "Объекты", [tool("editText", "Edit PDF Text", "Редактировать текст", "square.and.pencil", .editText), tool("editContent", "Content Editor", "Редактор содержимого", "square.on.square.dashed", .editContent), tool("addText", "Add Text", "Добавить текст", "text.badge.plus", .addText), cmd("addImage", "Add Image", "Добавить изображение", "photo.badge.plus"), RibbonCommand("deleteObject", "Delete", "Удалить", "trash", .deleteSelection)]),
                 RibbonGroupSpec("comment", "Comment", "Комментарий", [tool("typewriter", "Text Box", "Текстовое поле", "character.cursor.ibeam", .typewriter), RibbonCommand("highlight", "Highlight Text", "Подсветить текст", "highlighter", .highlight), RibbonCommand("underline", "Underline", "Подчёркивание", "underline", .underline), cmd("stamp", "Stamp", "Штамп", "seal"), cmd("sticky", "Sticky Note", "Заметка", "note.text")]),
                 RibbonGroupSpec("links", "Links", "Ссылки", [cmd("addLink", "Add Link", "Добавить ссылку", "link"), cmd("editLink", "Edit Links", "Изменить ссылки", "link.badge.plus")]),
                 RibbonGroupSpec("security", "Security", "Защита", [cmd("sign", "Sign Document", "Подписать документ", "signature"), cmd("protect", "Protect", "Защитить", "lock.shield")])
@@ -1792,7 +2101,7 @@ private struct RibbonView: View {
             return [
                 RibbonGroupSpec("navigation", "Navigation", "Навигация", [cmd("historyBack", "Previous View", "Предыдущий вид", "arrow.uturn.backward"), cmd("historyForward", "Next View", "Следующий вид", "arrow.uturn.forward"), RibbonCommand("prev", "Previous Page", "Предыдущая страница", "chevron.left", .previous), RibbonCommand("next", "Next Page", "Следующая страница", "chevron.right", .next), RibbonCommand("first", "First Page", "Первая страница", "backward.end", .first), RibbonCommand("last", "Last Page", "Последняя страница", "forward.end", .last)]),
                 RibbonGroupSpec("zoom", "Zoom", "Масштаб", [RibbonCommand("actual", "1:1", "1:1", "1.magnifyingglass", .actualSize), RibbonCommand("zoomOut", "Zoom Out", "Уменьшить", "minus.magnifyingglass", .zoomOut), RibbonCommand("zoomIn", "Zoom In", "Увеличить", "plus.magnifyingglass", .zoomIn), RibbonCommand("fitPage", "Fit Page", "Вся страница", "arrow.down.right.and.arrow.up.left", .fitPage), RibbonCommand("fitWidth", "Fit Width", "По ширине", "arrow.left.and.right", .fitWidth), cmd("marquee", "Marquee Zoom", "Масштаб области", "viewfinder"), tool("snapshot", "Snapshot", "Снимок области", "camera.viewfinder", .snapshot)]),
-                RibbonGroupSpec("display", "Page Display", "Отображение страниц", layoutCommands() + [cmd("spacing", "Page Spacing", "Зазор страниц", "rectangle.split.2x1"), RibbonCommand("rulers", "Rulers", "Линейки", "ruler", .toggleRulers)]),
+                RibbonGroupSpec("display", "Page Display", "Отображение страниц", layoutCommands() + [cmd("spacing", "Page Spacing", "Зазор страниц", "rectangle.split.2x1"), RibbonCommand("rulers", "Rulers", "Линейки", "ruler", .toggleRulers), cmd("toggleGrid", "Grid", "Сетка", "grid")]),
                 RibbonGroupSpec("window", "Window", "Окно", [RibbonCommand("panels", "Panels", "Панели", "sidebar.left", .panels), cmd("newWindow", "New Window", "Новое окно", "macwindow.badge.plus"), cmd("cascade", "Cascade", "Каскадом", "square.stack")]),
                 RibbonGroupSpec("read", "Read Out Loud", "Чтение вслух", [cmd("read", "Read", "Читать", "speaker.wave.2"), cmd("pauseRead", "Pause", "Пауза", "pause.fill")])
             ]
@@ -1847,7 +2156,7 @@ private struct RibbonView: View {
                     RibbonGroupSpec("modify", "Modify", "Изменить", [cmd("bookmarkAddText", "Add Text", "Добавить текст", "text.badge.plus"), cmd("bookmarkCase", "Change Case", "Изменить регистр", "textformat"), cmd("bookmarkZoom", "Change Zoom", "Изменить масштаб", "magnifyingglass"), cmd("bookmarkDestination", "Named Destination to Link", "Имен. назначение в ссылку", "link"), cmd("bookmarkFind", "Find & Replace", "Найти и заменить", "text.magnifyingglass"), cmd("bookmarkActions", "Delete Actions", "Удалить действия", "trash"), cmd("bookmarkSort", "Sort", "Сортировать", "arrow.up.arrow.down"), cmd("bookmarkValidate", "Validate", "Утвердить", "checkmark.seal"), cmd("bookmarkMerge", "Merge Duplicates", "Объединить дубликаты", "arrow.triangle.merge")]),
                     RibbonGroupSpec("convert", "Convert", "Преобразовать", [cmd("bookmarkTOC", "Create Table of Contents", "Создать Содержание", "list.bullet.indent"), cmd("bookmarkLinks", "Link for Bookmarks", "Ссылка для закладок", "link.badge.plus"), cmd("bookmarkSortPages", "Sort Pages", "Сортировка страниц", "doc.text.magnifyingglass"), cmd("namedDestinations", "Named Destinations", "Именованные назначения", "list.bullet.rectangle"), cmd("bookmarkNamed", "Convert to Named Destinations", "Преобр. в им. назначения", "bookmark.fill"), cmd("bookmarkJSON", "Export Tree JSON", "Экспорт дерева JSON", "curlybraces"), cmd("bookmarkHTML", "Export to HTML", "Экспорт в HTML", "chevron.left.forwardslash.chevron.right"), cmd("bookmarkText", "Export to Text File", "Экспортировать в текстовый файл", "doc.text")])]
         case .help:
-            return [RibbonGroupSpec("ui", "UI Settings", "Настройки интерфейса", [RibbonCommand("theme", "Theme", "Тема", "circle.lefthalf.filled", .themePicker), cmd("customize", "Customize Ribbon", "Настроить ленту", "slider.horizontal.3"), RibbonCommand("language", "Language", "Язык", "globe", .languagePicker)]),
+            return [RibbonGroupSpec("ui", "UI Settings", "Настройки интерфейса", [cmd("customize", "Customize Ribbon", "Настроить ленту", "slider.horizontal.3"), RibbonCommand("theme", "Theme", "Тема", "circle.lefthalf.filled", .themePicker), RibbonCommand("language", "Language", "Язык", "globe", .languagePicker)]),
                     RibbonGroupSpec("help", "Contact", "Контакты", [RibbonCommand("support", "Support", "Поддержка", "person.crop.circle.badge.questionmark", .support), RibbonCommand("telegram", "Telegram", "Телеграм", "paperplane", .telegram)]),
                     RibbonGroupSpec("product", "Product", "Программа", [RibbonCommand("about", "About", "О программе", "info.circle", .about), cmd("updates", "Check Updates", "Проверить обновления", "arrow.clockwise"), cmd("license", "License", "Лицензия", "key")])]
         }
@@ -1860,32 +2169,183 @@ private struct RibbonView: View {
     }
 }
 
+private extension RibbonCommand {
+    var explanation: Bilingual {
+        switch action {
+        case .tool(.hand): Bilingual(en: "Drag the page to move around the document.", ru: "Перетаскивайте страницу мышью, чтобы перемещаться по документу.")
+        case .tool(.textSelection): Bilingual(en: "Drag over text to copy or mark it up.", ru: "Выделите текст мышью, чтобы скопировать его или добавить разметку.")
+        case .tool(.selectComments): Bilingual(en: "Click a comment or drag a box around several comments.", ru: "Щёлкните по комментарию или обведите рамкой несколько комментариев.")
+        case .tool(.snapshot): Bilingual(en: "Copy the visible part of the current page to the clipboard.", ru: "Скопировать видимую часть текущей страницы в буфер обмена.")
+        case .paste: Bilingual(en: "Insert clipboard contents into the document.", ru: "Вставить содержимое буфера обмена в документ.")
+        case .cut: Bilingual(en: "Copy the selection and remove it.", ru: "Скопировать выделенное в буфер обмена и удалить из документа.")
+        case .copy: Bilingual(en: "Copy the selection to the clipboard.", ru: "Скопировать выделенное в буфер обмена.")
+        case .fitPage: Bilingual(en: "Show the entire page.", ru: "Показать страницу целиком в области просмотра.")
+        case .feature("marquee"): Bilingual(en: "Drag a rectangle to zoom in.", ru: "Обведите область страницы для увеличения.")
+        case .zoomOut: Bilingual(en: "Reduce the zoom to see more of the page.", ru: "Уменьшить масштаб, чтобы видеть большую часть страницы.")
+        case .actualSize: Bilingual(en: "Reset the page zoom to 100%.", ru: "Вернуть масштаб страницы к 100 %.")
+        case .zoomIn: Bilingual(en: "Increase the zoom to see finer details.", ru: "Увеличить масштаб страницы, чтобы рассмотреть детали.")
+        case .fitWidth: Bilingual(en: "Fit the page to the width of the viewing area.", ru: "Подогнать страницу по ширине области просмотра.")
+        case .rotateLeft: Bilingual(en: "Rotate the current page 90° counterclockwise.", ru: "Повернуть текущую страницу на 90° против часовой стрелки.")
+        case .rotateRight: Bilingual(en: "Rotate the current page 90° clockwise.", ru: "Повернуть текущую страницу на 90° по часовой стрелке.")
+        default: title
+        }
+    }
+}
+
+private struct RibbonHover: ViewModifier {
+    @State private var hovered = false
+    @Environment(\.isEnabled) private var enabled
+    func body(content: Content) -> some View {
+        content.contentShape(Rectangle())
+            .overlay {
+                if hovered && enabled {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Palette.accent.opacity(0.16))
+                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Palette.accent.opacity(0.55)))
+                        .allowsHitTesting(false)
+                }
+            }
+            .onHover { hovered = $0 }
+    }
+}
+
 private struct RibbonGroupView: View {
     let group: RibbonGroupSpec
     @ObservedObject var manager: DocumentManager
+    private func compact(_ command: RibbonCommand) -> Bool {
+        switch group.id {
+        case "tools": command.id != "hand"
+        case "view": true
+        case "zoom": command.id != "snapshot"
+        default: false
+        }
+    }
+
+    @ViewBuilder private func label(_ command: RibbonCommand) -> some View {
+        if compact(command) {
+            let iconsOnly = group.id != "tools" || ["text","selectComments"].contains(command.id)
+            let selected = if case .tool(let tool) = command.action { manager.tool == tool } else { false }
+            HStack(spacing: 5) {
+                SystemSymbolImage(name: command.symbol)
+                    .font(.system(size: iconsOnly ? 16 : 14, weight: .medium)).frame(width: 19)
+                if !iconsOnly {
+                    Text(manager.text(command.title)).font(.system(size: 11)).lineLimit(1).fixedSize()
+                }
+            }
+            .foregroundStyle(selected ? Palette.accent : Palette.text)
+            .padding(.horizontal, 6)
+            .frame(width: iconsOnly ? 34 : nil, height: 29)
+            .background(selected ? Palette.selected : Palette.raised.opacity(0.55), in: RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+        } else {
+            commandLabel(command, manager: manager)
+        }
+    }
+
+    private func control(_ command: RibbonCommand) -> some View {
+        let enabled = manager.canPerform(command.action)
+        let title = manager.text(command.title)
+        let detail = manager.text(command.explanation)
+        return Group {
+            switch command.action {
+            case .panels: PanelsMenuButton(manager: manager, command: command)
+            case .languagePicker: LanguageMenuButton(manager: manager, command: command)
+            case .themePicker: ThemeMenuButton(manager: manager, command: command)
+            case .tool(.snapshot):
+                HStack(spacing: 0) {
+                    Button { manager.send(.feature("snapshotVisible")) } label: {
+                        label(command)
+                    }.buttonStyle(.plain).modifier(RibbonHover()).help(detail)
+                    Menu {
+                        Button(manager.language == .ru ? "Выделить область" : "Select region") { manager.perform(.tool(.snapshot)) }
+                        Button(manager.language == .ru ? "Изменить область…" : "Edit region…") { manager.send(.feature("snapshotRegion")) }.disabled(manager.snapshotSource?.id != manager.selectedID)
+                        Button(manager.language == .ru ? "Повторить снимок" : "Capture again") { manager.send(.feature("snapshotAgain")) }.disabled(manager.snapshotSource?.id != manager.selectedID)
+                        Button(manager.language == .ru ? "Снимок выбранного объекта" : "Capture selected object") { manager.send(.feature("snapshotObject")) }.disabled(manager.selectedAnnotation == nil && manager.selectedContent == nil)
+                        Button(manager.language == .ru ? "Печать снимка" : "Print snapshot") { manager.send(.feature("snapshotPrint")) }.disabled(manager.snapshotPNG == nil)
+                    } label: {
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                            .frame(width: 19, height: compact(command) ? 29 : 60).contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .modifier(RibbonHover())
+                    .help(manager.language == .ru ? "Выбрать область и другие действия со снимком" : "Select a region and other snapshot actions")
+                    .accessibilityLabel(manager.language == .ru ? "Меню снимка" : "Snapshot menu")
+                }
+            default:
+                Button { manager.perform(command.action) } label: {
+                    label(command)
+                }.buttonStyle(.plain)
+            }
+        }
+        .modifier(RibbonHover())
+        .disabled(!enabled).opacity(enabled ? 1 : 0.35)
+        .accessibilityLabel(title)
+        .help(title == detail ? title : title + "\n" + detail)
+        .modifier(RibbonContext(commands: [command],manager: manager))
+    }
+
+    @ViewBuilder private func clipboard(_ commands: [RibbonCommand]) -> some View {
+        if let primary = commands.first {
+            HStack(spacing: 0) {
+                Button { manager.perform(primary.action) } label: { label(primary) }
+                    .buttonStyle(.plain).modifier(RibbonHover())
+                    .disabled(!manager.canPerform(primary.action))
+                    .help(manager.text(primary.explanation))
+                Menu {
+                    ForEach(commands) { command in
+                        Button { manager.perform(command.action) } label: {
+                            Label(manager.text(command.title),systemImage: command.symbol)
+                        }.disabled(!manager.canPerform(command.action))
+                    }
+                } label: {
+                    Image(systemName: "chevron.down").font(.system(size: 10,weight: .semibold))
+                        .frame(width: 19,height: 29).contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .modifier(RibbonHover())
+                .help(manager.language == .ru ? "Команды буфера обмена" : "Clipboard commands")
+                .accessibilityLabel(manager.language == .ru ? "Буфер обмена" : "Clipboard")
+            }
+            .modifier(RibbonContext(commands: commands,manager: manager))
+        }
+    }
+
+    private func row(_ commands: [RibbonCommand]) -> some View {
+        HStack(spacing: 3) {
+            ForEach(commands) { command in control(command).fixedSize() }
+        }
+    }
+
+    private func stack(_ commands: [RibbonCommand]) -> some View {
+        VStack(spacing: 2) {
+            ForEach(commands) { command in control(command).fixedSize() }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 2) {
             HStack(spacing: 3) {
-                ForEach(group.commands) { command in
-                    Group {
-                        switch command.action {
-                        case .panels: PanelsMenuButton(manager: manager, command: command)
-                        case .languagePicker: LanguageMenuButton(manager: manager, command: command)
-                        case .themePicker: ThemeMenuButton(manager: manager, command: command)
-                        case .tool(.snapshot):
-                            Menu {
-                                Button(manager.language == .ru ? "Выделить область" : "Select region") { manager.perform(.tool(.snapshot)) }
-                                Button(manager.language == .ru ? "Изменить область…" : "Edit region…") { manager.send(.feature("snapshotRegion")) }.disabled(manager.snapshotSource?.id != manager.selectedID)
-                                Button(manager.language == .ru ? "Повторить снимок" : "Capture again") { manager.send(.feature("snapshotAgain")) }.disabled(manager.snapshotSource?.id != manager.selectedID)
-                                Button(manager.language == .ru ? "Снимок выбранного объекта" : "Capture selected object") { manager.send(.feature("snapshotObject")) }.disabled(manager.selectedAnnotation == nil && manager.selectedContent == nil)
-                                Button(manager.language == .ru ? "Печать снимка" : "Print snapshot") { manager.send(.feature("snapshotPrint")) }.disabled(manager.snapshotPNG == nil)
-                            } label: { commandLabel(command,manager: manager) }.menuStyle(.borderlessButton)
-                        default:
-                            Button { manager.perform(command.action) } label: {
-                                commandLabel(command, manager: manager)
-                            }.buttonStyle(.plain)
-                        }
-                    }.disabled(!manager.canPerform(command.action)).opacity(manager.canPerform(command.action) ? 1 : 0.35)
+                let commands = group.commands
+                switch group.id {
+                case "tools":
+                    row(commands.filter { $0.id == "hand" })
+                    stack(commands.filter { ["text","selectComments"].contains($0.id) })
+                    VStack(alignment: .leading,spacing: 2) {
+                        row(commands.filter { $0.id == "snapshot" })
+                        clipboard(commands.filter { ["pasteObject","cutObject","copyObject"].contains($0.id) })
+                    }
+                case "view", "zoom":
+                    let icons = commands.filter { compact($0) }
+                    VStack(alignment: .leading,spacing: 2) {
+                        row(Array(icons.prefix(3)))
+                        row(Array(icons.dropFirst(3)))
+                    }
+                    row(commands.filter { !compact($0) })
+                case "ui":
+                    row(commands.filter { !["theme","language"].contains($0.id) })
+                    stack(commands.filter { ["theme","language"].contains($0.id) })
+                default:
+                    ForEach(commands) { command in control(command) }
                 }
             }.frame(maxHeight: .infinity, alignment: .center)
             Text(manager.text(group.title)).font(.system(size: 9)).foregroundStyle(Palette.muted).lineLimit(1).padding(.bottom, 3)
@@ -1898,7 +2358,8 @@ private struct RibbonGroupView: View {
 @MainActor
 private func commandLabel(_ command: RibbonCommand, manager: DocumentManager) -> some View {
     let selected: Bool
-    if case .toggleRulers = command.action { selected = manager.rulersVisible }
+    if command.id == "toggleGrid" { selected = manager.gridVisible }
+    else if case .toggleRulers = command.action { selected = manager.rulersVisible }
     else if case .tool(let tool) = command.action { selected = manager.tool == tool }
     else { selected = false }
     return VStack(spacing: 5) {
@@ -1912,14 +2373,14 @@ private func commandLabel(_ command: RibbonCommand, manager: DocumentManager) ->
     .foregroundStyle(selected ? Palette.accent : Palette.text)
     .frame(width: 59, height: 60)
     .background(selected ? Palette.selected : Palette.raised.opacity(0.55), in: RoundedRectangle(cornerRadius: 4))
-    .help(manager.text(command.title))
 }
 
 private struct PanelsMenuButton: View {
     @ObservedObject var manager: DocumentManager
     @ObservedObject private var panels: PanelWorkspaceModel
     let command: RibbonCommand
-    init(manager: DocumentManager, command: RibbonCommand) { self.manager = manager; self.panels = manager.panels; self.command = command }
+    var small = false
+    init(manager: DocumentManager, command: RibbonCommand, small: Bool = false) { self.small = small; self.manager = manager; self.panels = manager.panels; self.command = command }
     var body: some View {
         Menu {
             ForEach(WorkspacePanel.allCases) { panel in
@@ -1928,14 +2389,32 @@ private struct PanelsMenuButton: View {
                     set: { manager.panels.setVisible($0, for: panel) }
                 ))
             }
-        } label: { commandLabel(command, manager: manager) }
-            .menuStyle(.borderlessButton).help(manager.text(command.title))
+        } label: {
+            if small { SystemSymbolImage(name: command.symbol).frame(width: 22,height: 22) }
+            else { commandLabel(command, manager: manager) }
+        }
+            .menuStyle(.borderlessButton).menuIndicator(small ? .hidden : .automatic).help(manager.text(command.title))
+    }
+}
+
+private struct RibbonPreferenceLabel: View {
+    let command: RibbonCommand
+    let title: String
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: command.symbol).frame(width: 17)
+            Text(title).font(.system(size: 11)).lineLimit(1)
+        }
+        .frame(width: 76,height: 29,alignment: .leading)
+        .padding(.leading,6)
+        .background(Palette.raised.opacity(0.55),in: RoundedRectangle(cornerRadius: 4))
     }
 }
 
 private struct ThemeMenuButton: View {
     @ObservedObject var manager: DocumentManager
     let command: RibbonCommand
+    var small = false
     var body: some View {
         Menu {
             ForEach(AppTheme.allCases) { theme in
@@ -1944,14 +2423,18 @@ private struct ThemeMenuButton: View {
                     else { Text(manager.text(theme.title)) }
                 }
             }
-        } label: { commandLabel(command, manager: manager) }
-        .menuStyle(.borderlessButton).help(manager.text(command.title))
+        } label: {
+            if small { SystemSymbolImage(name: command.symbol).frame(width: 22,height: 22) }
+            else { RibbonPreferenceLabel(command: command,title: manager.text(command.title)) }
+        }
+        .menuStyle(.borderlessButton).menuIndicator(small ? .hidden : .automatic).help(manager.text(command.title))
     }
 }
 
 private struct LanguageMenuButton: View {
     @ObservedObject var manager: DocumentManager
     let command: RibbonCommand
+    var small = false
     var body: some View {
         Menu {
             ForEach(AppLanguage.allCases) { language in
@@ -1960,8 +2443,66 @@ private struct LanguageMenuButton: View {
                     else { Text(language.displayName) }
                 }
             }
-        } label: { commandLabel(command, manager: manager) }
-            .menuStyle(.borderlessButton).help(manager.text(command.title))
+        } label: {
+            if small { SystemSymbolImage(name: command.symbol).frame(width: 22,height: 22) }
+            else { RibbonPreferenceLabel(command: command,title: manager.text(command.title)) }
+        }
+            .menuStyle(.borderlessButton).menuIndicator(small ? .hidden : .automatic).help(manager.text(command.title))
+    }
+}
+
+private struct PageTabDrop: NSViewRepresentable {
+    let manager: DocumentManager
+    let target: PDFDocumentItem
+    func makeNSView(context: Context) -> Receiver {
+        let view = Receiver()
+        view.registerForDraggedTypes([PDFThumbnailGrid.dragType])
+        return view
+    }
+    func updateNSView(_ view: Receiver, context: Context) {
+        view.manager = manager
+        view.target = target
+    }
+    final class Receiver: NSView {
+        weak var manager: DocumentManager?
+        weak var target: PDFDocumentItem?
+        private var hover: DispatchWorkItem?
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard PDFThumbnailGrid.draggingPages else { return nil }
+            return super.hitTest(point)
+        }
+        func beginHover(_ payload: String) -> Bool {
+            guard let manager, let target, manager.dragSource(payload, target: target) != nil else { return false }
+            cancelHover()
+            wantsLayer = true
+            layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.28).cgColor
+            let work = DispatchWorkItem { [weak manager, weak target] in
+                guard let manager, let target, manager.dragSource(payload, target: target) != nil else { return }
+                manager.select(target.id)
+            }
+            hover = work
+            DispatchQueue.main.asyncAfter(deadline: .now()+0.4, execute: work)
+            return true
+        }
+        func cancelHover() {
+            hover?.cancel()
+            hover = nil
+            layer?.backgroundColor = nil
+        }
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+            guard let payload = sender.draggingPasteboard.string(forType: PDFThumbnailGrid.dragType),
+                  beginHover(payload) else { return [] }
+            return .copy
+        }
+        override func draggingExited(_ sender: NSDraggingInfo?) { cancelHover() }
+        override func draggingEnded(_ sender: NSDraggingInfo) { cancelHover() }
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            cancelHover()
+            guard let manager, let target, let payload = sender.draggingPasteboard.string(forType: PDFThumbnailGrid.dragType),
+                  manager.dragSource(payload, target: target) != nil else { return false }
+            DispatchQueue.main.async { manager.dropOnTab(payload, target: target) }
+            return true
+        }
     }
 }
 
@@ -1994,20 +2535,21 @@ private struct DocumentTabs: View {
                 Task { @MainActor in manager.moveTab(id,before: item.id) }
             }; return true
         }
+        .overlay { PageTabDrop(manager: manager, target: item) }
         .contextMenu {
-            Button(manager.language == .ru ? "Дублировать вид" : "Duplicate view") { manager.duplicateView(item.id) }
-            Button(manager.language == .ru ? "Открепить в новое окно" : "Move to new window") { manager.detachTab(item.id) }
-            Button(manager.language == .ru ? "Второй вид в новом окне" : "Duplicate in new window") { manager.duplicateView(item.id,detached: true) }
-            Button(manager.language == .ru ? "Разделить по вертикали" : "Split side by side") { manager.splitView(item.id,horizontal: true) }
-            Button(manager.language == .ru ? "Разделить по горизонтали" : "Split top and bottom") { manager.splitView(item.id,horizontal: false) }
+            Button(manager.language == .ru ? "Дублировать вид" : "Duplicate view", systemImage: "doc.on.doc") { manager.duplicateView(item.id) }
+            Button(manager.language == .ru ? "Открепить в новое окно" : "Move to new window", systemImage: "macwindow.on.rectangle") { manager.detachTab(item.id) }
+            Button(manager.language == .ru ? "Второй вид в новом окне" : "Duplicate in new window", systemImage: "plus.rectangle.on.rectangle") { manager.duplicateView(item.id,detached: true) }
+            Button(manager.language == .ru ? "Разделить по вертикали" : "Split side by side", systemImage: "rectangle.split.2x1") { manager.splitView(item.id,horizontal: true) }
+            Button(manager.language == .ru ? "Разделить по горизонтали" : "Split top and bottom", systemImage: "rectangle.split.1x2") { manager.splitView(item.id,horizontal: false) }
             Divider()
-            Button(manager.language == .ru ? "Показать в Finder" : "Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }.disabled(item.isUntitled)
-            Button(manager.language == .ru ? "Копировать путь" : "Copy path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(item.url.path,forType: .string) }
-            Button(manager.language == .ru ? "Свойства документа" : "Document properties") { manager.select(item.id); manager.panels.select(.properties) }
+            Button(manager.language == .ru ? "Показать в Finder" : "Reveal in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }.disabled(item.isUntitled)
+            Button(manager.language == .ru ? "Копировать путь" : "Copy path", systemImage: "link") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(item.url.path,forType: .string) }
+            Button(manager.language == .ru ? "Свойства документа" : "Document properties", systemImage: "info.circle") { manager.select(item.id); manager.panels.select(.properties) }
             Divider()
-            Button(manager.language == .ru ? "Закрыть другие" : "Close others") { manager.closeTabs(manager.documents.filter { $0.id != item.id }.map(\.id)) }
-            Button(manager.language == .ru ? "Закрыть справа" : "Close tabs to right") { if let index = manager.documents.firstIndex(where: { $0.id == item.id }) { manager.closeTabs(Array(manager.documents.dropFirst(index+1)).map(\.id)) } }
-            Button(manager.language == .ru ? "Закрыть всё" : "Close all") { manager.closeTabs(manager.documents.map(\.id)) }
+            Button(manager.language == .ru ? "Закрыть другие" : "Close others", systemImage: "xmark.circle") { manager.closeTabs(manager.documents.filter { $0.id != item.id }.map(\.id)) }
+            Button(manager.language == .ru ? "Закрыть справа" : "Close tabs to right", systemImage: "arrow.right.to.line") { if let index = manager.documents.firstIndex(where: { $0.id == item.id }) { manager.closeTabs(Array(manager.documents.dropFirst(index+1)).map(\.id)) } }
+            Button(manager.language == .ru ? "Закрыть всё" : "Close all", systemImage: "xmark.square") { manager.closeTabs(manager.documents.map(\.id)) }
         }
     }
 }
@@ -2040,13 +2582,20 @@ private struct WorkspaceArea: View {
         GeometryReader { geometry in
             let count = (panels.activePanel(on: .left) == nil ? 0 : 1) + (panels.activePanel(on: .right) == nil ? 0 : 1)
             let maximum = min(600, max(200, (geometry.size.width - 300) / CGFloat(max(1, count))))
-            HStack(spacing: 0) {
-                PanelIconStrip(side: .left, manager: manager, panels: panels)
-                DockedPanelContainer(side: .left, manager: manager, panels: panels, maximumWidth: maximum)
-                if manager.selected != nil { viewer } else { EmptyWorkspace(manager: manager) }
-                DockedPanelContainer(side: .right, manager: manager, panels: panels, maximumWidth: maximum)
-                PanelIconStrip(side: .right, manager: manager, panels: panels)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            let rows = (panels.activePanel(on: .top) == nil ? 0 : 1) + (panels.activePanel(on: .bottom) == nil ? 0 : 1)
+            let height = max(120, (geometry.size.height - 180) / CGFloat(max(1, rows)))
+            VStack(spacing: 0) {
+                HorizontalDock(side: .top, limit: height, manager: manager, panels: panels)
+                HStack(spacing: 0) {
+                    PanelIconStrip(side: .left, manager: manager, panels: panels)
+                    DockedPanelContainer(side: .left, manager: manager, panels: panels, maximumWidth: maximum)
+                    if manager.selected != nil { viewer } else { EmptyWorkspace(manager: manager) }
+                    DockedPanelContainer(side: .right, manager: manager, panels: panels, maximumWidth: maximum)
+                    PanelIconStrip(side: .right, manager: manager, panels: panels)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                HorizontalDock(side: .bottom, limit: height, manager: manager, panels: panels)
+            }.background(DockSurface(panels: panels))
+            .overlay { DockGuides(panels: panels, widthLimit: maximum, heightLimit: height) }
         }
     }
     @ViewBuilder private var viewer: some View {
@@ -2096,7 +2645,8 @@ private struct PanelIconStrip: View {
         VStack(spacing: 4) {
             ForEach(WorkspacePanel.allCases.filter {
                 let config = panels.configuration(for: $0)
-                return (config.dock == .floating ? config.lastDock : config.dock) == side
+                let dock = config.dock == .floating ? config.lastDock : config.dock
+                return (dock == .right ? PanelDock.right : .left) == side
             }) { panel in
                 let config = panels.configuration(for: panel)
                 Button { panels.toggleDrawer(panel) } label: {
@@ -2110,6 +2660,99 @@ private struct PanelIconStrip: View {
         }.padding(.top, 5).frame(width: 33).frame(maxHeight: .infinity).background(Palette.ribbon)
     }
 }
+private struct DockSurface: NSViewRepresentable {
+    let panels: PanelWorkspaceModel
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        panels.workspace = view
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) { panels.workspace = view }
+}
+
+private struct PanelTabs: View {
+    let side: PanelDock
+    @ObservedObject var panels: PanelWorkspaceModel
+    @ObservedObject var manager: DocumentManager
+    var body: some View {
+        let active = panels.activePanel(on: side)
+        ScrollViewReader { reader in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 1) {
+                    ForEach(panels.panels(on: side)) { tab in
+                        HStack(spacing: 4) {
+                            Button(manager.text(tab.title)) { panels.select(tab) }
+                            Button { panels.setVisible(false, for: tab) } label: {
+                                Image(systemName: "xmark").font(.system(size: 9)).frame(width: 16, height: 22)
+                            }
+                        }.buttonStyle(.plain).font(.system(size: 11)).lineLimit(1)
+                        .padding(.leading, 7).padding(.trailing, 3).frame(height: 27)
+                        .background(tab == active ? Palette.selected : Palette.raised)
+                        .overlay(alignment: .bottom) { if tab == active { Palette.accent.frame(height: 2) } }
+                        .id(tab)
+                    }
+                }
+            }.onChange(of: active, initial: true) { _, value in
+                if let value { reader.scrollTo(value, anchor: .center) }
+            }
+        }.frame(height: 28).background(Palette.panel)
+    }
+}
+
+private struct HorizontalDock: View {
+    let side: PanelDock
+    let limit: CGFloat
+    @ObservedObject var manager: DocumentManager
+    @ObservedObject var panels: PanelWorkspaceModel
+    var body: some View {
+        if let panel = panels.activePanel(on: side) {
+            let height = min(limit, panels.configuration(for: panel).width)
+            VStack(spacing: 0) {
+                PanelHeader(panel: panel, manager: manager)
+                ActivePanelBody(panel: panel, manager: manager).frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                PanelTabs(side: side, panels: panels, manager: manager)
+            }.frame(height: height).clipped().background(Palette.panel)
+            .overlay(alignment: side == .top ? .bottom : .top) {
+                Rectangle().fill(Palette.muted.opacity(0.35)).frame(height: 4)
+                    .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
+                        panels.beginResize()
+                        panels.resize(panel, translation: value.translation.height * (side == .top ? 1 : -1), initialWidth: height)
+                    }.onEnded { _ in panels.endResize(panel) })
+            }
+        }
+    }
+}
+
+private struct DockGuides: View {
+    @ObservedObject var panels: PanelWorkspaceModel
+    let widthLimit: CGFloat
+    let heightLimit: CGFloat
+    var body: some View {
+        if let panel = panels.dragging {
+            ZStack {
+                ForEach([PanelDock.left, .right, .top, .bottom]) { edge in
+                    let horizontal = edge == .top || edge == .bottom
+                    let alignment: Alignment = edge == .left ? .leading : edge == .right ? .trailing : edge == .top ? .top : .bottom
+                    let size = panels.configuration(for: panels.activePanel(on: edge) ?? panel).width
+                    let selected = panels.preview == edge
+                    ZStack {
+                        if selected {
+                            Rectangle().fill(Color.blue.opacity(0.32)).overlay(Rectangle().strokeBorder(Color.blue, lineWidth: 2))
+                                .frame(width: horizontal ? nil : min(widthLimit, size), height: horizontal ? min(heightLimit, size) : nil)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                        }
+                        Image(systemName: "arrow." + (edge == .top ? "up" : edge == .bottom ? "down" : edge.rawValue))
+                            .font(.system(size: 17, weight: .semibold)).foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(selected ? Color.blue : Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+                            .padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                    }
+                }
+            }.allowsHitTesting(false)
+        }
+    }
+}
+
 private struct DockedPanelContainer: View {
     let side: PanelDock
     let maximumWidth: CGFloat
@@ -2125,7 +2768,8 @@ private struct DockedPanelContainer: View {
                 if side == .right { PanelResizeHandle(panel: panel, manager: manager, direction: -1, initialWidth: width).frame(width: 6) }
                 VStack(spacing: 0) {
                     PanelHeader(panel: panel, manager: manager)
-                    ActivePanelBody(panel: panel, manager: manager)
+                    ActivePanelBody(panel: panel, manager: manager).frame(maxHeight: .infinity).clipped()
+                    PanelTabs(side: side, panels: panels, manager: manager)
                 }.frame(width: width).frame(maxHeight: .infinity).background(Palette.panel)
                 if side == .left { PanelResizeHandle(panel: panel, manager: manager, direction: 1, initialWidth: width).frame(width: 6) }
             }
@@ -2189,17 +2833,24 @@ private struct PanelHeader: View {
     var body: some View {
         let config = manager.panels.configuration(for: panel)
         HStack(spacing: 3) {
-            Text(manager.text(panel.title)).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-            Spacer(minLength: 0)
+            HStack(spacing: 4) {
+                Image(systemName: "line.3.horizontal").foregroundStyle(Palette.muted)
+                Text(manager.text(panel.title)).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                Spacer(minLength: 0)
+            }.frame(height: 28).contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 5, coordinateSpace: .global)
+                .onChanged { _ in manager.panels.track(panel) }
+                .onEnded { _ in manager.panels.track(panel); manager.panels.finishDrag() })
+            .help(manager.language == .ru ? "Перетащите к краю или отпустите для отсоединения" : "Drag to an edge or release to float")
             Button { manager.panels.setDock(config.dock == .floating ? config.lastDock : .floating, for: panel) } label: {
                 SystemSymbolImage(name: config.dock == .floating ? "rectangle.inset.filled" : "macwindow").frame(width: 20, height: 23)
             }.buttonStyle(.plain).help(manager.language == .ru ? "Отсоединить / закрепить" : "Detach / Re-dock")
-            Button { manager.panels.setDock(.left, for: panel) } label: {
-                SystemSymbolImage(name: "arrow.left").frame(width: 20, height: 23)
-            }.buttonStyle(.plain).disabled(config.dock == .left).help(manager.language == .ru ? "Переместить влево" : "Dock Left")
-            Button { manager.panels.setDock(.right, for: panel) } label: {
-                SystemSymbolImage(name: "arrow.right").frame(width: 20, height: 23)
-            }.buttonStyle(.plain).disabled(config.dock == .right).help(manager.language == .ru ? "Переместить вправо" : "Dock Right")
+            Menu {
+                ForEach(PanelDock.allCases) { dock in
+                    Button(manager.text(dock.title)) { manager.panels.setDock(dock, for: panel) }.disabled(dock == config.dock)
+                }
+            } label: { Image(systemName: "rectangle.split.3x3") }
+            .menuStyle(.borderlessButton).frame(width: 31)
             Button { manager.panels.setVisible(false, for: panel) } label: {
                 SystemSymbolImage(name: "xmark").frame(width: 20, height: 23)
             }.buttonStyle(.plain).help(manager.language == .ru ? "Закрыть панель" : "Close panel")
@@ -2227,14 +2878,39 @@ private struct PanelBody: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private func pageButton(_ action: String,_ symbol: String,_ ru: String,_ en: String) -> some View {
+        Button {
+            if let index = manager.thumbnailPages.first { manager.thumbnailCommand(action,index: index) }
+        } label: { Image(systemName: symbol).frame(width: 19,height: 21) }
+        .disabled(!manager.canThumbnailCommand(action)).help(manager.language == .ru ? ru : en)
+    }
+    private var replacementControls: some View {
+        let ru = manager.language == .ru
+        return VStack(alignment: .leading,spacing: 6) {
+            TextField(ru ? "Заменить на" : "Replace with",text: $manager.replacementText)
+                .help(ru ? "Оставьте пустым, чтобы удалить найденный текст" : "Leave empty to remove matched text")
+            HStack {
+                Button(ru ? "Заменить" : "Replace") { Task { await manager.replaceMatches?(false) } }
+                Button(ru ? "Заменить все" : "Replace All") { Task { await manager.replaceMatches?(true) } }
+            }.controlSize(.small)
+                .disabled(!manager.searchCompleted || manager.currentSearchSelection == nil ||
+                          manager.selected?.document.allowsDocumentChanges != true || manager.replacingMatches)
+            if manager.replacingMatches { ProgressView().controlSize(.small) }
+            if !manager.replacementStatus.isEmpty {
+                Text(manager.replacementStatus).font(.caption).fixedSize(horizontal: false,vertical: true)
+            }
+        }
+    }
     private var searchList: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Text(manager.language == .ru ? "Найти и заменить" : "Find and Replace").font(.headline)
             HStack {
                 TextField(manager.language == .ru ? "Текст в PDF" : "Text in PDF", text: $manager.searchText)
                     .onSubmit { manager.runSearch() }
                 Button { manager.runSearch() } label: { SystemSymbolImage(name: "magnifyingglass") }
                     .help(manager.language == .ru ? "Найти" : "Find")
             }.disabled(manager.selected == nil)
+            replacementControls
             HStack {
                 if manager.searchRunning { ProgressView().controlSize(.small) }
                 Text(manager.language == .ru ? "Совпадений: \(manager.searchMatches.count)" : "Matches: \(manager.searchMatches.count)")
@@ -2277,24 +2953,31 @@ private struct PanelBody: View {
             if let item = manager.selected {
                 let document = item.document
                 VStack(spacing: 4) {
-                    HStack {
-                        Button { manager.thumbnailZoom = max(0, manager.thumbnailZoom-0.1) } label: { SystemSymbolImage(name: "minus.magnifyingglass") }
-                            .disabled(manager.thumbnailZoom <= 0)
-                        Spacer()
-                        Button { manager.thumbnailZoom = 1 } label: { SystemSymbolImage(name: "arrow.left.and.right") }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        Button { manager.stepColumns(-1) } label: { Image(systemName: "plus.magnifyingglass") }
+                            .disabled(min(manager.thumbnailColumns,manager.thumbnailLimit) <= 1)
+                            .help(manager.language == .ru ? "Увеличить миниатюры" : "Larger thumbnails")
+                        Button { manager.stepColumns(1) } label: { Image(systemName: "minus.magnifyingglass") }
+                            .disabled(manager.thumbnailColumns >= manager.thumbnailLimit)
+                            .help(manager.language == .ru ? "Уменьшить миниатюры" : "Smaller thumbnails")
+                        Button { manager.thumbnailColumns = 1 } label: { Image(systemName: "arrow.left.and.right") }
                             .help(manager.language == .ru ? "По ширине панели" : "Fit panel width")
-                        Spacer()
-                        Button { manager.thumbnailZoom = min(1, manager.thumbnailZoom+0.1) } label: { SystemSymbolImage(name: "plus.magnifyingglass") }
-                            .disabled(manager.thumbnailZoom >= 1)
+                        pageButton("rotateLeft","rotate.left","Повернуть влево","Rotate left")
+                        pageButton("rotateRight","rotate.right","Повернуть вправо","Rotate right")
+                        pageButton("print","printer","Печать выделенных","Print selected")
+                        pageButton("delete","trash","Удалить выделенные","Delete selected")
+                        pageButton("duplicate","plus.square.on.square","Дублировать","Duplicate")
                         Menu {
                             Toggle(manager.language == .ru ? "Номера страниц из PDF" : "PDF page labels", isOn: $thumbnailLogicalLabels)
                         } label: { SystemSymbolImage(name: "number") }
                             .menuStyle(.borderlessButton).fixedSize()
                             .help(manager.language == .ru ? "Нумерация миниатюр" : "Thumbnail numbering")
-                    }.buttonStyle(.plain).padding(.horizontal,10).help(manager.language == .ru ? "Размер миниатюр" : "Thumbnail size")
+                    }.controlSize(.small).buttonStyle(.borderless).padding(.horizontal,5)
+                    }.frame(height: 25)
                     PDFThumbnailGrid(documentID: item.id, revision: item.store.revision,
                         pageCount: item.pageCount, currentPage: item.pageIndex, selected: item.selectedPages,
-                        zoom: manager.thumbnailZoom, interactive: manager.thumbnailGestureActive || panels.isResizing,
+                        columns: manager.thumbnailColumns, interactive: manager.thumbnailGestureActive || panels.isResizing,
                         logicalLabels: thumbnailLogicalLabels, russian: manager.language == .ru,
                         aspect: { index in thumbnailRatio(document.page(at: index)) },
                         label: { index in thumbnailLogicalLabels ? (document.page(at: index)?.label ?? String(index + 1)) : String(index + 1) },
@@ -2319,7 +3002,9 @@ private struct PanelBody: View {
                             PDFWindowPool.shared.focus(manager, window: window)
                             manager.refreshPresentation()
                         },
-                        acceptDrop: { payload, index in receivePageDrop(payload, before: index, item: item) })
+                        acceptDrop: { payload, index in receivePageDrop(payload, before: index, item: item) },
+                        viewports: manager.thumbnailViewports, pan: manager.panThumbnail,
+                        capacityChanged: { manager.thumbnailLimit = $0 })
                 }.background(ThumbnailGestureRegion(manager: manager))
             } else { empty(manager.language == .ru ? "Откройте PDF" : "Open a PDF",symbol: "doc.text") }
         }
@@ -2335,6 +3020,11 @@ private struct PanelBody: View {
         let parts = payload.split(separator: "|")
         guard parts.count == 3, UUID(uuidString: String(parts[0])) != nil,
               Int(parts[2]) != nil, manager.selected?.id == item.id else { return false }
+        if manager.dragSource(payload, target: item) != nil {
+            DispatchQueue.main.async { manager.dropOnTab(payload, target: item, before: index) }
+            return true
+        }
+        guard parts[0] == item.id.uuidString else { return false }
         manager.send(.feature("pages-drop:\(parts[0]):\(parts[1]):\(index):\(parts[2])"))
         return true
     }
@@ -2354,9 +3044,9 @@ private struct PanelBody: View {
                 }.contentShape(Rectangle()).onTapGesture(count: 2) {
                     if manager.selected?.document.allowsCopying == true { manager.send(.feature("attachmentOpen:\(entry.index)")) }
                 }.contextMenu {
-                    Button(manager.language == .ru ? "Открыть…" : "Open…") { manager.send(.feature("attachmentOpen:\(entry.index)")) }.disabled(manager.selected?.document.allowsCopying != true)
-                    Button(manager.language == .ru ? "Извлечь…" : "Extract…") { manager.send(.feature("attachmentExtract:\(entry.index)")) }.disabled(manager.selected?.document.allowsCopying != true)
-                    Button(manager.language == .ru ? "Удалить" : "Delete") { manager.send(.feature("attachmentDelete:\(entry.index)")) }.disabled(manager.selected?.document.allowsDocumentChanges != true)
+                    Button(manager.language == .ru ? "Открыть…" : "Open…", systemImage: "folder") { manager.send(.feature("attachmentOpen:\(entry.index)")) }.disabled(manager.selected?.document.allowsCopying != true)
+                    Button(manager.language == .ru ? "Извлечь…" : "Extract…", systemImage: "square.and.arrow.down") { manager.send(.feature("attachmentExtract:\(entry.index)")) }.disabled(manager.selected?.document.allowsCopying != true)
+                    Button(manager.language == .ru ? "Удалить" : "Delete", systemImage: "trash") { manager.send(.feature("attachmentDelete:\(entry.index)")) }.disabled(manager.selected?.document.allowsDocumentChanges != true)
                 }
             }.listStyle(.plain)
         }.onAppear { DispatchQueue.main.async { manager.send(.feature("attachmentRefresh")) } }
@@ -2379,9 +3069,9 @@ private struct PanelBody: View {
                                 Text(row.title).font(.system(size: 11)).lineLimit(2).padding(.leading, CGFloat(row.depth * 10)).foregroundStyle(manager.selectedOutline === row.node ? Palette.accent : Palette.text)
                             }.buttonStyle(.plain)
                             .contextMenu {
-                                Button(manager.language == .ru ? "Добавить дочернюю" : "Add child") { manager.addBookmarkPrompt(parent: row.node) }
-                                Button(manager.language == .ru ? "Переименовать" : "Rename") { manager.renameBookmark(row.node) }
-                                Button(manager.language == .ru ? "Удалить" : "Delete") { manager.deleteBookmark(row.node) }
+                                Button(manager.language == .ru ? "Добавить дочернюю" : "Add child", systemImage: "bookmark") { manager.addBookmarkPrompt(parent: row.node) }
+                                Button(manager.language == .ru ? "Переименовать" : "Rename", systemImage: "pencil") { manager.renameBookmark(row.node) }
+                                Button(manager.language == .ru ? "Удалить" : "Delete", systemImage: "trash") { manager.deleteBookmark(row.node) }
                             }
                         }
                     }.listStyle(.plain)
@@ -2516,7 +3206,10 @@ private struct WorkspacePropertiesContent: View {
                 if manager.selectedContent?.kind == "group" || (manager.selected != nil && manager.tool == .editContent) {
                     Button(manager.language == .ru ? "Вложенные Form: независимое преобразование…" : "Nested Forms: independent transform…") { manager.send(.feature("formResourceTransform")) }
                 }
-                if source.active || manager.selectedAnnotation != nil || manager.selectedContent != nil {
+                if manager.selectedFieldCount > 0 {
+                    Text((manager.language == .ru ? "Выделено объектов: " : "Selected objects: ") + String(manager.selectedFieldCount)).bold()
+                    Text(manager.language == .ru ? "Потяните за выделенный объект для перемещения группы. Esc снимает выделение." : "Drag a selected object to move the group. Esc clears the selection.").font(.caption)
+                } else if source.active || manager.selectedAnnotation != nil || manager.selectedContent != nil {
                     SourceOrAnnotationProperties(manager: manager)
                 } else if let item = manager.selected {
                     if [.distance,.perimeter,.area,.calibration].contains(manager.tool) {
@@ -2542,7 +3235,7 @@ private struct WorkspacePropertiesContent: View {
         }
     }
     private func row(_ title: String,_ value: String) -> some View {
-        VStack(alignment: .leading,spacing: 3) { Text(title).font(.system(size: 9)).foregroundStyle(Palette.muted); Text(value).font(.system(size: 11)).textSelection(.enabled) }
+        InspectorRow(title) { Text(value).textSelection(.enabled) }
     }
 }
 
@@ -2550,8 +3243,7 @@ private struct DocumentPropertiesView: View {
     @ObservedObject var item: PDFDocumentItem
     let russian: Bool
     var body: some View {
-        VStack(alignment: .leading,spacing: 12) {
-                    Text(russian ? "Свойства документа" : "Document properties").font(.headline)
+        InspectorSection(russian ? "Свойства документа" : "Document properties") {
                     row(russian ? "Файл" : "File",item.filename)
                     row(russian ? "Страниц" : "Pages",String(item.pageCount))
                     if let page = item.document.page(at: item.pageIndex) {
@@ -2565,7 +3257,7 @@ private struct DocumentPropertiesView: View {
         }
     }
     private func row(_ title: String,_ value: String) -> some View {
-        VStack(alignment: .leading,spacing: 3) { Text(title).font(.system(size: 9)).foregroundStyle(Palette.muted); Text(value).font(.system(size: 11)).textSelection(.enabled) }
+        InspectorRow(title) { Text(value).textSelection(.enabled) }
     }
 }
 
@@ -2669,18 +3361,24 @@ private struct SourceOrAnnotationProperties: View {
 private struct AnnotationStyleControls: View {
     @ObservedObject var manager: DocumentManager
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(manager.language == .ru ? "Оформление аннотации" : "Annotation appearance").font(.system(size: 11, weight: .semibold))
-            ColorPicker(manager.language == .ru ? "Цвет" : "Color", selection: $manager.annotationColor, supportsOpacity: false)
-            HStack {
-                Text(manager.language == .ru ? "Толщина" : "Stroke")
-                Slider(value: $manager.annotationStrokeWidth, in: 0.5...12)
-                Text(String(format: "%.1f", manager.annotationStrokeWidth)).frame(width: 30)
+        InspectorSection(manager.language == .ru ? "Оформление аннотации" : "Annotation appearance") {
+            InspectorRow(manager.language == .ru ? "Цвет" : "Color") {
+                ColorPicker("",selection: $manager.annotationColor,supportsOpacity: false)
             }
-            HStack { Text(manager.language == .ru ? "Непрозр." : "Opacity"); Slider(value: $manager.annotationOpacity, in: 0...1) }
-            Stepper("\(manager.language == .ru ? "Шрифт" : "Font"): \(Int(manager.textFontSize))", value: $manager.textFontSize, in: 6...72)
-            Toggle(manager.language == .ru ? "Заливка фигуры" : "Shape fill",isOn: $manager.annotationFill)
-            Toggle(manager.language == .ru ? "Рамка текста" : "Text border", isOn: $manager.textBorderEnabled)
+            InspectorRow(manager.language == .ru ? "Толщина" : "Stroke") {
+                HStack {
+                    Slider(value: $manager.annotationStrokeWidth,in: 0.5...12)
+                    Text(String(format: "%.1f",manager.annotationStrokeWidth))
+                }
+            }
+            InspectorRow(manager.language == .ru ? "Непрозрачность" : "Opacity") {
+                Slider(value: $manager.annotationOpacity,in: 0...1)
+            }
+            InspectorRow(manager.language == .ru ? "Шрифт" : "Font") {
+                HStack { Text(String(Int(manager.textFontSize))); Stepper("",value: $manager.textFontSize,in: 6...72) }
+            }
+            InspectorRow(manager.language == .ru ? "Заливка фигуры" : "Shape fill") { Toggle("",isOn: $manager.annotationFill) }
+            InspectorRow(manager.language == .ru ? "Рамка текста" : "Text border") { Toggle("",isOn: $manager.textBorderEnabled) }
             if manager.selectedAnnotation != nil {
                 Button(manager.language == .ru ? "Применить к выбранной" : "Apply to selected") { manager.send(.applyAnnotationStyle) }
             }
@@ -2707,13 +3405,15 @@ private func makeBookmarkRows(root: PDFOutline, document: PDFDocument?, depth: I
 }
 
 private struct FloatingPanelContents: View {
-    let panel: WorkspacePanel
     @ObservedObject var panels: PanelWorkspaceModel
     @ObservedObject var manager: DocumentManager
     var body: some View {
         VStack(spacing: 0) {
-            PanelHeader(panel: panel, manager: manager)
-            ActivePanelBody(panel: panel, manager: manager)
+            if let panel = panels.activePanel(on: .floating) {
+                PanelHeader(panel: panel, manager: manager)
+                ActivePanelBody(panel: panel, manager: manager).frame(maxHeight: .infinity).clipped()
+                PanelTabs(side: .floating, panels: panels, manager: manager)
+            }
         }.frame(minWidth: 200, minHeight: 180)
             .background(Palette.panel).foregroundStyle(Palette.text).preferredColorScheme(manager.theme.colorScheme)
     }
@@ -2738,7 +3438,15 @@ private struct StatusBar: View {
                 Text(String(format: "X %.2f  Y %.2f %@", point.x / manager.rulerUnit.pointsPerUnit, point.y / manager.rulerUnit.pointsPerUnit, manager.rulerUnit.rawValue))
                     .font(.system(size: 9, design: .monospaced)).foregroundStyle(Palette.muted)
             }
-            Picker("Units", selection: $manager.rulerUnit) { ForEach(RulerUnit.allCases) { unit in Text(unit.rawValue).tag(unit) } }.labelsHidden().frame(width: 62)
+            Menu {
+                ForEach(RulerUnit.allCases) { unit in
+                    Button { manager.rulerUnit = unit } label: {
+                        if unit == manager.rulerUnit { Label(unit.rawValue, systemImage: "checkmark") }
+                        else { Text(unit.rawValue) }
+                    }
+                }
+            } label: { Text(manager.rulerUnit.rawValue) }
+            .fixedSize().frame(width: 62).accessibilityLabel(manager.language == .ru ? "Единицы" : "Units")
             SystemSymbolImage(name: "minus.magnifyingglass").font(.system(size: 10))
             Slider(value: Binding(get: { log(Double(PDFZoomLimits.clamp(manager.selected?.zoom ?? 1))) }, set: { manager.send(.setZoom(CGFloat(exp($0)))) }), in: log(Double(PDFZoomLimits.minimum))...log(Double(PDFZoomLimits.maximum)))
                 .frame(width: 120).disabled(manager.selected == nil)
@@ -2909,6 +3617,7 @@ private struct PDFViewer: NSViewRepresentable {
         var navigationGeneration = 0
         var textPopover: NSPopover?
         var sourceDocument: ObjectIdentifier?
+        var fontPage = -1
         var fontDocument: ObjectIdentifier?
         var fontNames: [String] = []
         var sourceOutlineData: Data?
@@ -2920,14 +3629,138 @@ private struct PDFViewer: NSViewRepresentable {
         var lastSearchNavigationID = -1
 
         init(manager: DocumentManager) { self.manager = manager }
+        private func pageMenu(_ view: PDFViewerView, page: PDFPage, point: CGPoint) -> NSMenu? {
+            guard let item = manager.selected, page.document === item.document, !item.document.isLocked else { return nil }
+            let doc = item.document
+            if view.fieldGroup == nil, let hit = view.comment(at: point, on: page) {
+                if !view.selectedAnnotations.contains(where: { $0 === hit }) {
+                    clearContentSelection(view)
+                    view.setSourceSelection(nil)
+                    view.clearSelection()
+                    view.selectAnnotation(hit)
+                }
+            } else if view.selectedAnnotation != nil {
+                view.selectAnnotation(nil)
+            }
+            manager.selectedAnnotation = view.selectedAnnotation
+            manager.hasTextSelection = !(view.currentSelection?.string ?? "").isEmpty
+            manager.refreshClipboard()
+            let ru = manager.language == .ru
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            func add(_ en: String, _ russian: String, _ icon: String, _ enabled: Bool = true,
+                     to parent: NSMenu, run: @escaping @MainActor () -> Void) -> NSMenuItem {
+                let entry = PDFPageMenuItem(title: ru ? russian : en, action: #selector(PDFPageMenuItem.invoke), keyEquivalent: "")
+                entry.target = entry
+                entry.run = run
+                entry.setPDFContextIcon(icon)
+                entry.isEnabled = enabled
+                parent.addItem(entry)
+                return entry
+            }
+            func group(_ en: String, _ russian: String, _ icon: String) -> NSMenu {
+                let child = NSMenu()
+                child.autoenablesItems = false
+                add(en, russian, icon, to: menu) {}.submenu = child
+                return child
+            }
+            func command(_ en: String, _ russian: String, _ icon: String, _ action: RibbonAction,
+                         _ key: String = "", in parent: NSMenu? = nil, allowed: Bool = true) {
+                let entry = add(en, russian, icon, allowed && manager.canPerform(action), to: parent ?? menu) { [weak manager = manager] in
+                    manager?.perform(action)
+                }
+                entry.keyEquivalent = key
+                if case .tool(let tool) = action, manager.tool == tool { entry.state = .on }
+            }
+            _ = add("Add Bookmark…", "Добавить закладку…", "bookmark", doc.allowsDocumentChanges, to: menu) { [weak manager = manager] in
+                manager?.addBookmarkPrompt(target: page)
+            }
+            _ = add("Add Note…", "Добавить примечание…", "note.text", doc.allowsCommenting, to: menu) { [weak self] in
+                self?.placeObject(.note, on: page, point: point, view: view)
+            }
+            _ = add("Add Image…", "Добавить изображение…", "photo", doc.allowsDocumentChanges, to: menu) { [weak self] in
+                self?.importImage(page: page, view: view, point: point)
+            }
+            _ = add("Add QR Code…", "Добавить QR-код…", "qrcode", doc.allowsDocumentChanges, to: menu) { [weak self] in
+                self?.insertQR(page: page, view: view, point: point)
+            }
+            menu.addItem(.separator())
+            command("Hand", "Рука", "hand.raised", .tool(.hand))
+            command("Snapshot", "Снимок", "camera", .tool(.snapshot))
+            command("Select Text", "Выделить текст", "text.cursor", .tool(.textSelection))
+            command("Select Comments", "Выделить комментарии", "cursorarrow", .tool(.selectComments))
+            if manager.hasTextSelection {
+                command("Highlight", "Подсветить текст", "highlighter", .highlight)
+                command("Underline", "Подчеркнуть", "underline", .underline)
+            }
+            let zoom = group("Zoom", "Масштаб", "magnifyingglass")
+            command("Zoom In", "Увеличить", "plus.magnifyingglass", .zoomIn, in: zoom)
+            command("Zoom Out", "Уменьшить", "minus.magnifyingglass", .zoomOut, in: zoom)
+            command("Actual Size", "Реальный размер", "1.circle", .actualSize, in: zoom)
+            command("Fit Page", "Страница целиком", "doc", .fitPage, in: zoom)
+            command("Fit Width", "По ширине", "arrow.left.and.right", .fitWidth, in: zoom)
+            menu.addItem(.separator())
+            let mutable = view.selectedAnnotation == nil || view.canModifyAnnotationSelection
+            command("Cut", "Вырезать", "scissors", .cut, "x", allowed: mutable && doc.allowsCopying)
+            command("Copy", "Копировать", "doc.on.doc", .copy, "c")
+            command("Paste", "Вставить", "doc.on.clipboard", .paste, "v")
+            command("Delete", "Удалить", "trash", .deleteSelection, allowed: mutable)
+            _ = add("Deselect", "Снять выделение", "xmark.rectangle",
+                    view.fieldGroup != nil || view.selectedAnnotation != nil || manager.hasTextSelection || view.contentSelection != nil || view.sourceSelection != nil, to: menu) { [weak self] in
+                view.clearFieldGroup()
+                view.clearSelection()
+                view.selectAnnotation(nil)
+                view.setSourceSelection(nil)
+                self?.clearContentSelection(view)
+            }
+            menu.addItem(.separator())
+            let go = group("Go To", "Перейти к", "arrow.right.doc")
+            command("First Page", "Первая страница", "backward.end", .first, in: go)
+            command("Previous Page", "Предыдущая страница", "chevron.left", .previous, in: go)
+            command("Next Page", "Следующая страница", "chevron.right", .next, in: go)
+            command("Last Page", "Последняя страница", "forward.end", .last, in: go)
+            command("Print…", "Печать…", "printer", .print, "p")
+            command("Find…", "Найти…", "magnifyingglass", .feature("search"), "f")
+            _ = add("Properties", "Свойства", "slider.horizontal.3", to: menu) { [weak manager = manager] in
+                manager?.panels.select(.properties)
+            }
+            return menu
+        }
+
         func attach(_ view: PDFViewerView) {
             self.view = view; view.delegate = self
+            view.makePageMenu = { [weak self, weak view] page, point in
+                guard let self, let view else { return nil }
+                return self.pageMenu(view, page: page, point: point)
+            }
             view.onFocus = { [weak manager = manager,weak view] in
                 guard let manager else { return }
                 if let parent = manager.parentManager { parent.splitFocused = true } else { manager.splitFocused = false }
                 PDFWindowPool.shared.focus(manager,window: view?.window)
             }
+            manager.replaceMatches = { [weak self] all in await self?.replaceSearchResults(all: all) }
             manager.finishSourceEditing = { [weak self] in self?.finishSourceEditor() ?? true }
+            manager.reloadTransferredPages = { [weak self, weak view] item in
+                guard let self, let view, view.document === item.document else { return }
+                self.reload(view,document: item,pageIndex: item.pageIndex)
+            }
+            manager.directNavigation = { [weak self, weak view] command in
+                guard let self, let view, let item = self.manager.selected, view.document === item.document else { return false }
+                self.perform(command,on: view); return true
+            }
+            manager.panThumbnail = { [weak view] index,center in
+                guard let view, let page = view.document?.page(at: index), let canvas = view.documentView,
+                      let scroll = view.internalScrollView else { return }
+                let rect = view.convert(page.bounds(for: view.displayBox),from: page)
+                let point = canvas.convert(CGPoint(x: rect.minX + center.x * rect.width,
+                    y: rect.minY + (view.isFlipped ? center.y : 1-center.y) * rect.height),from: view)
+                let clip = scroll.contentView
+                var target = clip.bounds
+                target.origin = CGPoint(x: point.x-target.width/2,y: point.y-target.height/2)
+                clip.scroll(to: clip.constrainBoundsRect(target).origin)
+                scroll.reflectScrolledClipView(clip)
+                view.onViewportChange?()
+            }
             manager.captureNavigation = { [weak self, weak view] in if let self, let view, let item = self.manager.selected { self.recordNavigation(view, item: item) } }
             view.engineeringSnapper = { [weak self,weak view] page,point in
                 view?.engineeringSnapIndicator = nil
@@ -2958,6 +3791,18 @@ private struct PDFViewer: NSViewRepresentable {
                     guard let self, let view else { return }
                     self.openSourceEditor(on: page, point: point, adding: adding, activating: activate, view: view)
                 }
+            }
+            view.onFieldCount = { [weak self] count in
+                guard let self, self.manager.selectedFieldCount != count else { return }
+                self.manager.selectedFieldCount = count
+            }
+            view.onFieldBox = { [weak self,weak view] page,box,crossing in
+                guard let self,let view else { return }
+                self.selectFields(page,box: box,crossing: crossing,view: view)
+            }
+            view.onFieldMove = { [weak self,weak view] delta in
+                guard let self,let view else { return }
+                self.editFields(view,delta: delta)
             }
             view.onContentRequest = { [weak self,weak view] page,point in
                 guard let self,let view else { return }; self.selectContent(on: page,point: point,in: view)
@@ -2991,6 +3836,12 @@ private struct PDFViewer: NSViewRepresentable {
                     if view?.selectedAnnotation != nil || (view?.sourceSelection == nil && view?.sourceInline == nil && view?.contentSelection == nil) { self?.manager.selectedContent = nil }
                 }
             }
+            view.onNewDrawing = { [weak self] page, id in
+                guard let item = self?.manager.selected, page.document === item.document else { return }
+                item.historyGroup = ""; item.redoHistory.removeAll()
+                item.undoHistory.append(.init(data: Data(),page: item.document.index(for: page),zoom: item.zoom,bookmarks: nil,drawingID: id))
+                if item.undoHistory.count > 100 { item.undoHistory.removeFirst() }
+            }
             view.onWillModify = { [weak self] in if let self,let item = self.manager.selected { self.manager.recordUndo(item,group: "annotation") } }
             view.onAnnotationChanged = { [weak self] in self?.manager.send(.refresh) }
             view.onMarkupFinished = { [weak self,weak view] in
@@ -3020,7 +3871,7 @@ private struct PDFViewer: NSViewRepresentable {
             }
         }
         func detach() {
-            manager.finishSourceEditing = nil; manager.captureNavigation = nil
+            manager.replaceMatches = nil; manager.finishSourceEditing = nil; manager.captureNavigation = nil; manager.panThumbnail = nil; manager.directNavigation = nil; manager.reloadTransferredPages = nil
             navigationWork?.cancel(); navigationWork = nil
             for token in observationTokens { NotificationCenter.default.removeObserver(token) }
             observationTokens.removeAll()
@@ -3050,6 +3901,10 @@ private struct PDFViewer: NSViewRepresentable {
         private var previousBounds = CGRect.zero
         func update(_ view: PDFViewerView) {
             manager.invalidateStaleSearch()
+            if view.gridVisible != manager.gridVisible {
+                view.gridVisible = manager.gridVisible
+                view.refreshOverlay()
+            }
             var changed = previousBounds != view.bounds
             previousBounds = view.bounds
             if activeDocumentID != manager.selected?.id || view.document !== manager.selected?.document {
@@ -3106,10 +3961,10 @@ private struct PDFViewer: NSViewRepresentable {
             }
             if lastCommand != manager.commandIndex {
                 lastCommand = manager.commandIndex
-                let command = manager.command
+                let command = manager.command, documentID = manager.selected?.id
                 Task { @MainActor [weak self, weak view] in
                     await Task.yield()
-                    guard let self, let view else { return }
+                    guard let self, let view, self.manager.selected?.id == documentID else { return }
                     self.perform(command, on: view)
                 }
             }
@@ -3119,7 +3974,7 @@ private struct PDFViewer: NSViewRepresentable {
         private func perform(_ command: ViewerCommand, on view: PDFViewerView) {
             guard let item = manager.selected, view.document === item.document else { return }
             if case .history(let offset) = command { restoreNavigation(offset, view: view, item: item); return }
-            recordNavigation(view, item: item)
+            if command != .refresh { recordNavigation(view, item: item) }
             switch command {
             case .rotate,.deletePageAt,.duplicatePageAt,.blankPageAt,.rotatePageAt,.insertBlankPage,.deletePage,.duplicatePage:
                 guard finishSourceEditor() else { return }; manager.recordUndo(item,group: "pages")
@@ -3133,7 +3988,8 @@ private struct PDFViewer: NSViewRepresentable {
             case .cut: copyObjects(on: view, cutting: true)
             case .paste: pasteObjects(on: view)
             case .deleteSelection: deleteObjects(on: view)
-            case .refresh: break
+            case .refresh:
+                if let annotation = view.selectedAnnotation, annotation.page == nil { view.selectAnnotation(nil) }
             case .zoomIn: view.resetPagePadding(); view.autoScales = false; view.scaleFactor = min(view.maxScaleFactor, view.scaleFactor * 1.2)
             case .zoomOut: view.resetPagePadding(); view.autoScales = false; view.scaleFactor = max(view.minScaleFactor, view.scaleFactor / 1.2)
             case .actualSize: view.resetPagePadding(); view.autoScales = false; view.scaleFactor = 1
@@ -3283,6 +4139,62 @@ private struct PDFViewer: NSViewRepresentable {
                 } catch { self.sourceError(error) }
             }
         }
+        private func selectFields(_ page: PDFPage,box: CGRect,crossing: Bool,view: PDFViewerView) {
+            guard let item = manager.selected, page.document === item.document, view.document === item.document else { return }
+            let index = item.document.index(for: page)
+            clearContentSelection(view)
+            view.setSourceSelection(nil); view.selectAnnotation(nil); view.clearSelection()
+            do {
+                var indices = Set<Int>(), frames = [CGRect]()
+                if view.activeTool == .editText {
+                    var blocks = view.sourceBlocks.filter { $0.page === page }.map(\.block)
+                    if blocks.isEmpty { blocks = try PDFSourceSession.blocks(data: sourceData(item),pageIndex: index) }
+                    for block in blocks where (crossing ? box.intersects(block.snapshot.bounds) : box.contains(block.snapshot.bounds)) {
+                        // Never select an enclosing Form in place of its nested text.
+                        guard !block.objectIndices.isEmpty else {
+                            manager.say("Nested text requires individual editing.","Текст внутри вложенной группы нужно редактировать отдельно."); return
+                        }
+                        indices.formUnion(block.objectIndices); frames.append(block.snapshot.bounds)
+                    }
+                } else {
+                    for object in try contentSession(item: item,index: index).objects where (crossing ? box.intersects(object.bounds) : box.contains(object.bounds)) {
+                        indices.insert(object.index); frames.append(object.bounds)
+                    }
+                }
+                guard !indices.isEmpty else { return }
+                view.fieldGroup = .init(page: page,indices: indices,frames: frames,revision: item.store.revision)
+            } catch { sourceError(error) }
+        }
+
+        fileprivate func editFields(_ view: PDFViewerView,delta: CGPoint?,copy: Bool = false,cut: Bool = false,board: NSPasteboard = .general) {
+            guard let group = view.fieldGroup,let item = manager.selected,group.page.document === item.document,
+                  view.document === item.document,item.store.revision == group.revision else { view.clearFieldGroup(); return }
+            do {
+                let index = item.document.index(for: group.page)
+                let session = try PDFContentSession(data: sourceData(item),pageIndex: index)
+                if copy {
+                    guard item.document.allowsCopying else { return }
+                    let data = try JSONEncoder().encode(session.clipboard(indices: group.indices))
+                    board.clearContents()
+                    guard board.setData(data,forType: ObjectClipboard.contentObject) else { throw PDFSourceError.content }
+                    manager.refreshClipboard(board: board)
+                    if !cut { return }
+                }
+                if let delta {
+                    let crop = group.page.bounds(for: .cropBox)
+                    guard group.frames.allSatisfy({ crop.contains($0.offsetBy(dx: delta.x,dy: delta.y)) }) else {
+                        manager.say("Keep the selection on the page.","Выделенные объекты должны остаться на странице."); return
+                    }
+                }
+                let data = try session.editGroup(group.indices,translation: delta)
+                item.historyGroup = ""
+                try installSourceData(data,item: item,index: index,view: view,bounds: nil)
+                item.historyGroup = ""
+                contentSessions.removeAll()
+                refreshSourceOutlines(view); refreshContentOutlines(view)
+            } catch { sourceError(error) }
+        }
+
         private func clearContentSelection(_ view: PDFViewerView) {
             view.contentSelection = nil; view.contentPreview = nil
             manager.contentProperties.reset(); manager.selectedContent = nil; view.refreshOverlay()
@@ -3385,6 +4297,67 @@ private struct PDFViewer: NSViewRepresentable {
             if let info,let page = item.document.page(at: index),let inserted = try contentSession(item: item,index: index).objects.last { activateContent(inserted,page: page,item: item,index: index,view: view); _ = info }
             refreshContentOutlines(view)
         }
+        private func replaceSearchResults(all: Bool) async {
+            guard !manager.replacingMatches,manager.searchCompleted,let view,let item = manager.selected,
+                  let id = manager.searchMatchID,let hit = manager.searchMatches.first(where: { $0.id == id }),
+                  finishSourceEditor(),manager.currentSearchSelection != nil,view.document === item.document else { return }
+            let document = item.document,revision = item.store.revision
+            let query = manager.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let replacement = manager.replacementText
+            let matches = manager.searchMatches
+            let pages = Dictionary(grouping: matches,by: \.page)
+            manager.replacingMatches = true
+            manager.replacementStatus = ""
+            defer { manager.replacingMatches = false }
+            do {
+                var data = try sourceData(item)
+                var count = 0
+                for index in (all ? pages.keys.sorted() : [hit.page]) {
+                    guard let page = document.page(at: index),let results = pages[index] else { throw PDFSourceError.textNotFound }
+                    let centers = results.map { result in
+                        let r = result.selection.bounds(for: page)
+                        return CGPoint(x: r.midX,y: r.midY)
+                    }
+                    var processed = Set<Int>()
+                    for i in results.indices where !processed.contains(i) && (all || results[i].id == id) {
+                        await Task.yield()
+                        guard manager.selected === item,item.document === document,item.store.revision == revision,
+                              manager.searchText.trimmingCharacters(in: .whitespacesAndNewlines) == query,
+                              manager.currentSearchSelection != nil,view.sourceInline == nil else { return }
+                        let session = try PDFSourceSession.editing(data: data,pageIndex: index,point: centers[i])
+                        let block = session.snapshot
+                        let hits = results.indices.filter { block.bounds.insetBy(dx: -0.5,dy: -0.5).contains(centers[$0]) }
+                        let text = NSMutableAttributedString(attributedString: block.attributedText)
+                        let source = block.text as NSString
+                        var ranges = [NSRange](),offset = 0
+                        while offset < source.length {
+                            let range = source.range(of: query,options: .caseInsensitive,range: NSRange(location: offset,length: source.length-offset))
+                            guard range.location != NSNotFound,range.length > 0 else { break }
+                            ranges.append(range)
+                            offset = NSMaxRange(range)
+                        }
+                        guard text.string == block.text,hits.contains(i),hits.count == ranges.count,
+                              processed.isDisjoint(with: hits) else { throw PDFSourceError.textNotFound }
+                        for (j,range) in zip(hits,ranges).reversed() where all || results[j].id == id {
+                            text.replaceCharacters(in: range,with: replacement)
+                            count += 1
+                        }
+                        processed.formUnion(hits)
+                        data = try session.applying(text: text.string,fontSize: block.fontSize,color: block.color,richText: text)
+                    }
+                }
+                guard count == (all ? matches.count : 1),view.document === document else { throw PDFSourceError.textNotFound }
+                item.historyGroup = "replace"
+                try installSourceData(data,item: item,index: hit.page,view: view,bounds: nil)
+                manager.runSearch()
+                manager.replacementStatus = manager.language == .ru ? "Заменено: \(count)" : "Replaced: \(count)"
+            } catch {
+                sourceError(error)
+                manager.replacementStatus = manager.language == .ru
+                    ? "Замена не выполнена. Проверьте текстовый блок и шрифт."
+                    : "Nothing replaced. Check the text block and font."
+            }
+        }
         private func sourceData(_ item: PDFDocumentItem) throws -> Data {
             guard item.document.allowsDocumentChanges else { throw PDFSourceError.permission }
             return try manager.serializedData(item)
@@ -3462,14 +4435,14 @@ private struct PDFViewer: NSViewRepresentable {
                 guard finishSourceEditor() else { return }
                 guard let targetPage = item.document.page(at: index) else { throw PDFSourceError.page }
                 let data = try sourceData(item)
+                if fontPage != index || fontDocument != ObjectIdentifier(item.document) {
+                    fontNames = try PDFSourceSession.documentFonts(data: data,pageIndex: index); fontPage = index; fontDocument = ObjectIdentifier(item.document)
+                }
                 let session = try adding
                     ? PDFSourceSession.adding(data: data,pageIndex: index,point: point,fontSize: CGFloat(manager.textFontSize),color: NSColor(manager.annotationColor))
                     : PDFSourceSession.editing(data: data,pageIndex: index,point: selectionPoint)
                 view.selectAnnotation(nil); view.setSourceSelection((targetPage,session.snapshot.bounds)); sourceAnchor = (index,selectionPoint)
                 let expectedDocument = item.document
-                if fontDocument != ObjectIdentifier(item.document) {
-                    fontNames = try PDFSourceSession.documentFonts(data: data); fontDocument = ObjectIdentifier(item.document)
-                }
                 manager.textProperties.fonts = fontNames
                 let previewData = try session.previewWithoutSelectedText()
                 let previewDocument = PDFDocument(data: previewData)
@@ -3563,6 +4536,7 @@ private struct PDFViewer: NSViewRepresentable {
         private func copyObjects(on view: PDFViewerView, cutting: Bool) {
             defer { manager.refreshClipboard() }
             guard view.document?.allowsCopying == true else { return }
+            if view.fieldGroup != nil { editFields(view,delta: nil,copy: true,cut: cutting); return }
             if view.contentSelection != nil { _ = copyContent(view,cut: cutting); return }
             if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
                 if cutting { editor.cut(nil) } else { editor.copy(nil) }; return
@@ -3593,6 +4567,7 @@ private struct PDFViewer: NSViewRepresentable {
             } catch { sourceError(error) }
         }
         private func deleteObjects(on view: PDFViewerView) {
+            if view.fieldGroup != nil { editFields(view,delta: nil); return }
             if view.contentSelection != nil { deleteContent(view); return }
             if let editor = NSApp.keyWindow?.firstResponder as? NSTextView { editor.delete(nil); return }
             if view.deleteSelectedAnnotation() { return }
@@ -3629,6 +4604,12 @@ private struct PDFViewer: NSViewRepresentable {
             if let data = board.data(forType: ObjectClipboard.contentObject),let item = manager.selected {
                 do { try pasteContent(data,item: item,view: view) } catch { sourceError(error) }; return
             }
+            if let type = board.availableType(from: [.png,.tiff]), let data = board.data(forType: type),
+               let image = NSBitmapImageRep(data: data)?.cgImage, finishSourceEditor(),
+               let page = view.currentPage, page.document?.allowsDocumentChanges == true {
+                insertBitmap(image,on: page,view: view,point: view.convert(CGPoint(x: view.bounds.midX,y: view.bounds.midY),to: page),size: 240)
+                return
+            }
             if let editor = NSApp.keyWindow?.firstResponder as? NSTextView { editor.paste(nil); return }
             guard let item = manager.selected, let target = view.currentPage else { return }
             if let data = board.data(forType: ObjectClipboard.annotations) {
@@ -3662,7 +4643,7 @@ private struct PDFViewer: NSViewRepresentable {
                 self.observeScroll(in: view)
                 let hasSelection = view.currentSelection != nil
                 if self.manager.hasTextSelection != hasSelection { self.manager.hasTextSelection = hasSelection }
-                self.syncPage(); self.syncMetrics(for: view); view.sourceInline?.updatePlacement(); view.refreshOverlay(); self.refreshSourceOutlines(view); self.refreshContentOutlines(view)
+                self.syncPage(); self.syncMetrics(for: view); view.sourceInline?.updateViewport(); view.refreshOverlay(); self.refreshSourceOutlines(view); self.refreshContentOutlines(view)
                 if item.zoom != view.scaleFactor { item.zoom = view.scaleFactor }
                 self.scheduleNavigation(view, item: item)
             }
@@ -3786,25 +4767,8 @@ private struct PDFViewer: NSViewRepresentable {
             guard finishSourceEditor(),let data = board.data(forType: ObjectClipboard.pages) ?? board.data(forType: .pdf),let document = PDFDocument(data: data),document.pageCount > 0 else {
                 manager.say("No PDF pages in the clipboard.","В буфере обмена нет страниц PDF."); return
             }
-            AnnotationMetadata.restore(document)
             let target = min(max(0,index),item.pageCount)
-            for offset in 0..<document.pageCount {
-                guard let source = document.page(at: offset),let copy = source.copy() as? PDFPage else { continue }
-                AnnotationMetadata.copy(from: source,to: copy); item.document.insert(copy,at: target+offset)
-            }
-            for offset in 0..<document.pageCount {
-                guard let source = document.page(at: offset),let copy = item.document.page(at: target+offset) else { continue }
-                let originals = source.annotations.filter { !AnnotationMetadata.isContainer($0) },duplicates = copy.annotations.filter { !AnnotationMetadata.isContainer($0) }
-                for (a,b) in zip(originals,duplicates) {
-                    guard let destination = (a.action as? PDFActionGoTo)?.destination ?? a.destination,let page = destination.page else { continue }
-                    let local = document.index(for: page)
-                    if local >= 0,local < document.pageCount,let actual = item.document.page(at: target+local) { let value = PDFDestination(page: actual,at: destination.point); value.zoom = destination.zoom; b.destination = value; b.action = PDFActionGoTo(destination: value) }
-                }
-            }
-            if let bookmarks = PDFBookmarkStore.capture(document),!bookmarks.isEmpty {
-                func shifted(_ record: PDFBookmarkStore.Record) -> PDFBookmarkStore.Record { PDFBookmarkStore.Record(title: record.title,page: record.page.map { $0+target },point: record.point,zoom: record.zoom,action: record.action,children: record.children.map(shifted)) }
-                PDFBookmarkStore.restore((PDFBookmarkStore.capture(item.document) ?? [])+bookmarks.map(shifted),on: item.document)
-            }
+            guard manager.insertPages(document, into: item, at: target) else { return }
             item.pageIndex = target; reload(view,document: item,pageIndex: target); manager.pageText = String(target+1); manager.send(.refresh)
         }
 
@@ -3865,13 +4829,24 @@ private struct PDFViewer: NSViewRepresentable {
 
         private func syncPage() {
             guard let view, let item = manager.selected, let page = view.currentPage else { return }
-            let index = max(0, item.document.index(for: page))
+            let index = item.document.index(for: page)
+            guard (0..<item.pageCount).contains(index) else { return }
             if item.pageIndex != index { item.pageIndex = index }
             let pageValue = String(index + 1)
             if manager.pageText != pageValue { manager.pageText = pageValue }
         }
 
         private func syncMetrics(for view: PDFViewerView) {
+            var frames = [Int:CGRect]()
+            for visible in view.visiblePages {
+                let r = view.convert(visible.bounds(for: view.displayBox),from: visible)
+                let v = r.intersection(view.visibleRect)
+                guard !v.isEmpty,let index = view.document?.index(for: visible) else { continue }
+                frames[index] = CGRect(x: (v.minX-r.minX)/r.width,
+                    y: (view.isFlipped ? v.minY-r.minY : r.maxY-v.maxY)/r.height,
+                    width: v.width/r.width,height: v.height/r.height)
+            }
+            if frames != manager.thumbnailViewports { manager.thumbnailViewports = frames }
             guard let page = view.currentPage, !view.bounds.isEmpty else {
                 if manager.rulerMetrics.valid { manager.rulerMetrics = RulerMetrics() }
                 return
@@ -4015,9 +4990,35 @@ private final class AnnotationOverlayView: NSView {
     weak var pdfView: PDFViewerView?
     override var isFlipped: Bool { pdfView?.isFlipped ?? false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    private func drawGrid(in pdf: PDFView) {
+        let path = NSBezierPath()
+        var step: CGFloat = 72 / 2.54
+        while step * max(pdf.scaleFactor, 0.01) < 12 { step *= 2 }
+        for page in pdf.visiblePages {
+            let crop = page.bounds(for: .cropBox)
+            let area = pdf.convert(pdf.visibleRect, to: page).intersection(crop)
+            guard !area.isEmpty else { continue }
+            func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                convert(pdf.convert(CGPoint(x: x, y: y), from: page), from: pdf)
+            }
+            let left = crop.minX + ceil((area.minX - crop.minX) / step) * step
+            let bottom = crop.minY + ceil((area.minY - crop.minY) / step) * step
+            for x in stride(from: left, to: area.maxX, by: step) {
+                path.move(to: point(x, area.minY)); path.line(to: point(x, area.maxY))
+            }
+            for y in stride(from: bottom, to: area.maxY, by: step) {
+                path.move(to: point(area.minX, y)); path.line(to: point(area.maxX, y))
+            }
+        }
+        NSColor.systemBlue.withAlphaComponent(0.35).setStroke()
+        path.lineWidth = 0.6
+        path.stroke()
+    }
     override func draw(_ dirtyRect: NSRect) {
         guard let pdf = pdfView else { return }
+        NSGraphicsContext.current?.cgContext.clear(dirtyRect)
         NSBezierPath(rect: bounds).addClip()
+        if pdf.gridVisible { drawGrid(in: pdf) }
         for annotation in pdf.selectedAnnotations {
             guard let page = annotation.page else { continue }
             let rect = convert(pdf.convert(annotation.bounds, from: page), from: pdf)
@@ -4033,13 +5034,29 @@ private final class AnnotationOverlayView: NSView {
         if let marquee = pdf.annotationMarquee {
             let area = CGRect(x: min(marquee.start.x,marquee.end.x),y: min(marquee.start.y,marquee.end.y),width: abs(marquee.end.x-marquee.start.x),height: abs(marquee.end.y-marquee.start.y))
             let rect = convert(pdf.convert(area,from: marquee.page),from: pdf)
-            NSColor.systemBlue.withAlphaComponent(0.12).setFill(); NSBezierPath(rect: rect).fill()
-            NSColor.systemBlue.setStroke(); let border = NSBezierPath(rect: rect); border.setLineDash([4,3],count: 2,phase: 0); border.stroke()
+            let color = pdf.crossingSelection ? NSColor.systemGreen : .systemBlue
+            color.withAlphaComponent(0.12).setFill(); NSBezierPath(rect: rect).fill()
+            color.setStroke(); let border = NSBezierPath(rect: rect)
+            if pdf.crossingSelection { border.setLineDash([4,3],count: 2,phase: 0) }
+            border.stroke()
+        }
+        if let group = pdf.fieldGroup,group.page.document === pdf.document {
+            let offset = pdf.fieldOffset
+            for frame in group.frames {
+                let rect = convert(pdf.convert(frame.offsetBy(dx: offset.x,dy: offset.y),from: group.page),from: pdf)
+                guard bounds.intersects(rect) else { continue }
+                NSColor.systemBlue.withAlphaComponent(0.15).setFill()
+                let path = NSBezierPath(rect: rect)
+                path.fill(); NSColor.systemBlue.setStroke(); path.lineWidth = 1.5; path.stroke()
+            }
         }
         if pdf.activeTool == .editText {
             NSColor(calibratedWhite: 0.55,alpha: 0.9).setStroke()
             for entry in pdf.sourceBlocks {
-                let rect = convert(pdf.convert(entry.block.snapshot.bounds,from: entry.page),from: pdf)
+                guard entry.page.document === pdf.document else { continue }
+                let block = entry.block.snapshot.bounds.intersection(entry.page.bounds(for: pdf.displayBox))
+                guard !block.isEmpty else { continue }
+                let rect = convert(pdf.convert(block,from: entry.page),from: pdf)
                 if rect.intersects(bounds) { let path = NSBezierPath(rect: rect); path.lineWidth = 0.7; path.stroke() }
             }
         }
@@ -4047,9 +5064,10 @@ private final class AnnotationOverlayView: NSView {
             var budget = 1200
             NSColor(calibratedWhite: 0.55,alpha: 0.55).setStroke()
             for entry in pdf.contentOutlines where budget > 0 {
-                let visible = pdf.convert(pdf.visibleRect,to: entry.page)
+                guard entry.page.document === pdf.document else { continue }
+                let visible = pdf.convert(pdf.visibleRect,to: entry.page).intersection(entry.page.bounds(for: pdf.displayBox))
                 guard entry.object.bounds.intersects(visible),max(entry.object.bounds.width,entry.object.bounds.height)*pdf.scaleFactor >= 8 else { continue }
-                let rect = convert(pdf.convert(entry.object.bounds,from: entry.page),from: pdf)
+                let rect = convert(pdf.convert(entry.object.bounds.intersection(entry.page.bounds(for: pdf.displayBox)),from: entry.page),from: pdf)
                 let path = NSBezierPath(rect: rect); path.lineWidth = 0.6; path.stroke(); budget -= 1
             }
             pdf.drawContentControls(in: self)
@@ -4156,7 +5174,28 @@ private enum PDFScreenTileRenderer {
 }
 
 @MainActor
+private final class PDFPageMenuItem: NSMenuItem {
+    var run: (@MainActor () -> Void)?
+    @objc func invoke() { run?() }
+}
+
+@MainActor
 private final class PDFViewerView: PDFView {
+    var makePageMenu: ((PDFPage, CGPoint) -> NSMenu?)?
+
+    override func rightMouseDown(with event: NSEvent) {
+        onFocus?()
+        guard sourceInline?.finish() != false else { return }
+        window?.makeFirstResponder(self)
+        let local = convert(event.locationInWindow, from: nil)
+        guard let page = page(for: local, nearest: false),
+              let menu = makePageMenu?(page, convert(local, to: page)) else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
     // PDFKit calls this on its tile workers, not necessarily on the main thread.
     // Submit images rather than PDF strokes to the layer-backed CGContext: on
     // affected macOS versions QuartzCore's WideLineRenderer can submit a zero
@@ -4194,15 +5233,17 @@ private final class PDFViewerView: PDFView {
     // synthesizes a getter thunk that traps before PDFKit can read the value.
     func installDocument(_ next: PDFDocument?) {
         if document !== next {
-            batchMove = nil; annotationMarquee = nil; transform = nil; selectAnnotation(nil)
+            clearFieldGroup(); batchMove = nil; annotationMarquee = nil; transform = nil; selectAnnotation(nil)
         }
         document = next
         AppDiagnostics.record("viewer_document_changed pages=\(next?.pageCount ?? 0)")
     }
-    var activeTool: PDFTool = .hand { didSet { if activeTool != oldValue { contentDrag = nil; contentPreview = nil; batchMove = nil; annotationMarquee = nil; window?.invalidateCursorRects(for: self) } } }
+    var gridVisible = false
+    var activeTool: PDFTool = .hand { didSet { if activeTool != oldValue { clearFieldGroup(); contentDrag = nil; contentPreview = nil; batchMove = nil; annotationMarquee = nil; window?.invalidateCursorRects(for: self) } } }
     var strokeColor: NSColor = .systemRed
     var strokeWidth: CGFloat = 2
     var fillEnabled = false
+    var onNewDrawing: ((PDFPage,String) -> Void)?
     var onWillModify: (() -> Void)?
     var onMarkupFinished: (() -> Void)?
     var onPlaceObject: ((PDFPage,CGPoint,PDFTool) -> Void)?
@@ -4210,6 +5251,24 @@ private final class PDFViewerView: PDFView {
     var onViewportChange: (() -> Void)?
     var onCreateText: ((PDFPage, CGPoint, PDFAnnotation?) -> Void)?
     var onEditText: ((PDFAnnotation) -> Void)?
+    struct FieldGroup {
+        let page: PDFPage
+        let indices: Set<Int>
+        let frames: [CGRect]
+        let revision: Int
+    }
+    var fieldGroup: FieldGroup? {
+        didSet { onFieldCount?(fieldGroup?.frames.count ?? 0); refreshOverlay() }
+    }
+    var onFieldCount: ((Int) -> Void)?
+    var onFieldBox: ((PDFPage,CGRect,Bool) -> Void)?
+    var onFieldMove: ((CGPoint) -> Void)?
+    private var fieldPress: (page: PDFPage,start: CGPoint,moving: Bool)?
+    var fieldOffset = CGPoint.zero
+    func clearFieldGroup() {
+        fieldPress = nil; fieldOffset = .zero
+        if fieldGroup != nil { fieldGroup = nil }
+    }
     var onContentRequest: ((PDFPage,CGPoint) -> Void)?
     var onContentTransform: ((PDFPage,PDFSourceSession.ContentObject,CGRect,CGFloat) -> Void)?
     var contentOutlines: [(page: PDFPage,object: PDFSourceSession.ContentObject)] = []
@@ -4229,6 +5288,12 @@ private final class PDFViewerView: PDFView {
     var onCursorChange: ((CGPoint?, CGPoint?) -> Void)?
     private(set) var selectedAnnotation: PDFAnnotation?
     private(set) var selectedAnnotations: [PDFAnnotation] = []
+    var crossingSelection: Bool {
+        guard let m = annotationMarquee else { return false }
+        let a = convert(convert(m.start,from: m.page),to: nil as NSView?)
+        let b = convert(convert(m.end,from: m.page),to: nil as NSView?)
+        return abs(a.y-b.y) < 1 ? b.x < a.x : b.y > a.y
+    }
     var annotationMarquee: (page: PDFPage,start: CGPoint,end: CGPoint,extending: Bool)?
     private struct BatchMove {
         struct Entry { let annotation: PDFAnnotation,bounds: CGRect,measurement: EngineeringMeasure? }
@@ -4269,6 +5334,7 @@ private final class PDFViewerView: PDFView {
         super.viewDidMoveToWindow()
         stopEventMonitoring()
         guard window != nil else { return }
+        overlay.wantsLayer = true; overlay.layerContentsRedrawPolicy = .duringViewResize
         overlay.clipsToBounds = true; overlay.pdfView = self; overlay.autoresizingMask = [.width, .height]
         addSubview(overlay, positioned: .above, relativeTo: nil); refreshOverlay()
         HoverGestureRouter.shared.register(self)
@@ -4328,6 +5394,11 @@ private final class PDFViewerView: PDFView {
             if inline.handle(at: local) != nil { return self }
             if let hit = inline.hit(at: local),inline.owns(hit) { return hit }
         }
+        // PDFKit's text layer would otherwise receive the context click.
+        if let event = NSApp.currentEvent, event.window === window,
+           event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
+            return self
+        }
         switch activeTool {
         case .distance,.perimeter,.area,.calibration: return self
         case .hand,.typewriter,.rectangle,.ellipse,.cloud,.pencil,.eraser,.note,.stamp,.link,.marquee,.snapshot,.formText,.formCheckbox,.formRadio,.formChoice,.formButton,.line,.arrow,.callout,.selectComments,.addText,.editText,.editContent:
@@ -4340,8 +5411,8 @@ private final class PDFViewerView: PDFView {
         super.resetCursorRects()
         switch activeTool {
         case .hand: addCursorRect(visibleRect, cursor: .openHand)
-        case .textSelection, .highlight, .underline, .strike, .typewriter, .addText, .editText: addCursorRect(visibleRect, cursor: .iBeam)
-        case .editContent: addCursorRect(visibleRect,cursor: .arrow)
+        case .textSelection, .highlight, .underline, .strike, .typewriter, .addText: addCursorRect(visibleRect, cursor: .iBeam)
+        case .editText, .editContent: addCursorRect(visibleRect,cursor: .arrow)
         case .distance,.perimeter,.area,.calibration,.rectangle, .ellipse, .cloud, .pencil, .eraser, .link, .marquee, .snapshot, .note, .stamp, .formText, .formCheckbox, .formRadio, .formChoice, .formButton, .line, .arrow, .callout: addCursorRect(visibleRect, cursor: .crosshair)
         default: break
         }
@@ -4377,8 +5448,8 @@ private final class PDFViewerView: PDFView {
         return selectedAnnotations.allSatisfy { $0.page === page && !AnnotationMetadata.isLocked($0) && (["Widget","Link"].contains($0.type ?? "") ? document.allowsDocumentChanges : document.allowsCommenting) }
     }
     var annotationSelectionBounds: CGRect { selectedAnnotations.reduce(CGRect.null) { $0.union($1.bounds) } }
-    func selectAnnotations(in rectangle: CGRect,page: PDFPage,extending: Bool = false) {
-        selectAnnotations(page.annotations.filter { $0.shouldDisplay && $0.type != "Widget" && $0.type != "Popup" && !AnnotationMetadata.isContainer($0) && $0.bounds.intersects(rectangle) },extending: extending)
+    func selectAnnotations(in rectangle: CGRect,page: PDFPage,extending: Bool = false,crossing: Bool = true) {
+        selectAnnotations(page.annotations.filter { $0.shouldDisplay && $0.type != "Widget" && $0.type != "Popup" && !AnnotationMetadata.isContainer($0) && (crossing ? rectangle.intersects($0.bounds) : rectangle.contains($0.bounds)) },extending: extending)
     }
     private func selectionMoveEntries() -> [BatchMove.Entry] {
         let roots = selectedAnnotations,popups = roots.compactMap(\.popup).filter { popup in popup.page === roots.first?.page && !roots.contains(where: { $0 === popup }) }
@@ -4411,6 +5482,11 @@ private final class PDFViewerView: PDFView {
         leader.startPoint = CGPoint(x: start.x - rect.minX, y: start.y - rect.minY)
         leader.endPoint = CGPoint(x: end.x - rect.minX, y: end.y - rect.minY)
     }
+    override func layout() {
+        super.layout()
+        overlay.needsDisplay = true
+    }
+
     func refreshOverlay() {
         if overlay.frame != bounds { overlay.frame = bounds }
         if overlay.superview === self && subviews.last !== overlay { addSubview(overlay, positioned: .above, relativeTo: nil) }
@@ -4445,7 +5521,12 @@ private final class PDFViewerView: PDFView {
         let r = annotation.bounds
         return [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
     }
+    func comment(at point: CGPoint, on page: PDFPage) -> PDFAnnotation? {
+        page.annotations.reversed().first { $0.shouldDisplay && $0.type != "Widget" && $0.type != "Popup" && !AnnotationMetadata.isContainer($0) && $0.bounds.insetBy(dx: -3,dy: -3).contains(point) }
+    }
+
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
         onFocus?()
         trackCursor(event)
         if activeTool == .hand {
@@ -4468,10 +5549,26 @@ private final class PDFViewerView: PDFView {
         }
         guard let page = page(for: local, nearest: false) else {
             guard sourceInline?.finish() != false else { return }
-            contentSelection = nil; contentPreview = nil; contentDrag = nil
+            clearFieldGroup(); contentSelection = nil; contentPreview = nil; contentDrag = nil
             setSourceSelection(nil); selectAnnotation(nil); return
         }
         let point = convert(local, to: page)
+        if (activeTool == .editText || activeTool == .editContent),sourceInline == nil,contentSelection == nil {
+            window?.makeFirstResponder(self)
+            let moving = fieldGroup?.page === page && fieldGroup?.frames.contains(where: { $0.contains(point) }) == true
+            if !moving {
+                clearFieldGroup()
+                if activeTool == .editContent {
+                    onContentRequest?(page,point)
+                    if let selected = contentSelection, !selected.object.bounds.contains(page.bounds(for: .cropBox)) {
+                        contentDrag = (point,selected.object.bounds,nil,false)
+                        return
+                    }
+                }
+            }
+            fieldPress = (page,point,moving)
+            return
+        }
         if activeTool == .editContent {
             window?.makeFirstResponder(self)
             if let selected = contentSelection,selected.page === page {
@@ -4498,7 +5595,7 @@ private final class PDFViewerView: PDFView {
                     return
                 }
             }
-            let annotation = page.annotations.reversed().first { $0.shouldDisplay && $0.type != "Widget" && $0.type != "Popup" && !AnnotationMetadata.isContainer($0) && $0.bounds.insetBy(dx: -3,dy: -3).contains(point) }
+            let annotation = comment(at: point, on: page)
             let additive = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.shift)
             if let annotation {
                 if additive || !selectedAnnotations.contains(where: { $0 === annotation }) { selectAnnotation(annotation,extending: additive,toggle: event.modifierFlags.contains(.command)) }
@@ -4531,6 +5628,16 @@ private final class PDFViewerView: PDFView {
     override func mouseDragged(with event: NSEvent) {
         if engineeringTool != nil { mouseMoved(with: event); return }
         trackCursor(event)
+        if let press = fieldPress {
+            let point = convert(convert(event.locationInWindow,from: nil),to: press.page)
+            let delta = CGPoint(x: point.x-press.start.x,y: point.y-press.start.y)
+            if hypot(delta.x,delta.y)*scaleFactor >= 3 || annotationMarquee != nil || fieldOffset != .zero {
+                if press.moving { fieldOffset = delta }
+                else { annotationMarquee = (press.page,press.start,point,false) }
+                refreshOverlay()
+            }
+            return
+        }
         if let drag = contentDrag,let selected = contentSelection {
             let point = convert(convert(event.locationInWindow,from: nil),to: selected.page)
             let rect = drag.bounds,dx = point.x-drag.start.x,dy = point.y-drag.start.y
@@ -4614,6 +5721,20 @@ private final class PDFViewerView: PDFView {
         super.mouseDragged(with: event)
     }
     override func mouseUp(with event: NSEvent) {
+        if let press = fieldPress {
+            fieldPress = nil
+            let delta = fieldOffset
+            fieldOffset = .zero
+            defer { annotationMarquee = nil; refreshOverlay() }
+            if let box = annotationMarquee {
+                let area = CGRect(x: box.start.x,y: box.start.y,width: box.end.x-box.start.x,height: box.end.y-box.start.y).standardized
+                onFieldBox?(press.page,area,crossingSelection)
+            } else if press.moving {
+                if delta != .zero { onFieldMove?(delta) }
+            } else if activeTool == .editText { onSourceTextRequest?(press.page,press.start,false,true) }
+
+            return
+        }
         if activeTool == .eraser { if eraserRecorded { eraserRecorded = false; onAnnotationChanged?() }; return }
         if contentDrag != nil {
             contentDrag = nil
@@ -4626,9 +5747,10 @@ private final class PDFViewerView: PDFView {
             if ![PDFTool.marquee,.snapshot,.link].contains(drawing.tool) { onAnnotationChanged?() }; return
         }
         if let marquee = annotationMarquee {
+            let crossing = crossingSelection
             annotationMarquee = nil
             let area = CGRect(x: min(marquee.start.x,marquee.end.x),y: min(marquee.start.y,marquee.end.y),width: abs(marquee.end.x-marquee.start.x),height: abs(marquee.end.y-marquee.start.y))
-            selectAnnotations(in: area,page: marquee.page,extending: marquee.extending); return
+            selectAnnotations(in: area,page: marquee.page,extending: marquee.extending,crossing: crossing); return
         }
         if let change = batchMove { batchMove = nil; if change.recorded { onAnnotationChanged?() }; refreshOverlay(); return }
         if transform != nil { transform = nil; updateEngineeringMeasurement(); onAnnotationChanged?(); return }
@@ -4666,9 +5788,9 @@ private final class PDFViewerView: PDFView {
         }
         if event.keyCode == 51 || event.keyCode == 117 {
             if activeTool == .selectComments && deleteSelectedAnnotation() { return }
-            if sourceSelection != nil { onClipboardCommand?(.deleteSelection); return }
+            if fieldGroup != nil || contentSelection != nil || sourceSelection != nil { onClipboardCommand?(.deleteSelection); return }
         }
-        if event.keyCode == 53 { contentSelection = nil; contentPreview = nil; contentDrag = nil; onSelectionChanged?(nil); selectAnnotation(nil); setSourceSelection(nil); preview = nil; transform = nil; batchMove = nil; annotationMarquee = nil; refreshOverlay(); return }
+        if event.keyCode == 53 { clearFieldGroup(); contentSelection = nil; contentPreview = nil; contentDrag = nil; onSelectionChanged?(nil); selectAnnotation(nil); setSourceSelection(nil); preview = nil; transform = nil; batchMove = nil; annotationMarquee = nil; refreshOverlay(); return }
         super.keyDown(with: event)
     }
     private func commitDrawing(_ drawing: Preview) {
@@ -4713,7 +5835,11 @@ private final class PDFViewerView: PDFView {
             if drawing.tool == .arrow { annotation.endLineStyle = .openArrow }
             if drawing.tool == .callout { annotation.startLineStyle = .openArrow }
         }
-        onWillModify?(); drawing.page.addAnnotation(annotation)
+        let id = UUID().uuidString
+        if drawing.tool != .callout, let onNewDrawing, annotation.setValue(id,forAnnotationKey: PDFAnnotationKey(rawValue: "/NM")) {
+            onNewDrawing(drawing.page,id)
+        } else { onWillModify?() }
+        drawing.page.addAnnotation(annotation)
         if drawing.tool == .callout { onCreateText?(drawing.page, end, annotation) }
         else { selectAnnotation(annotation) }
         setNeedsDisplay(bounds)
@@ -4746,6 +5872,7 @@ private final class PDFViewerView: PDFView {
         lastScrollOrigin = clip.bounds.origin
         clip.needsDisplay = true
         scroll.reflectScrolledClipView(clip)
+        sourceInline?.updateViewport()
         refreshOverlay(); onViewportChange?()
     }
     fileprivate func queueMagnification(_ delta: CGFloat,at point: CGPoint) {
@@ -4797,11 +5924,12 @@ private final class PDFViewerView: PDFView {
                 scroll.reflectScrolledClipView(clip)
             }
         }
+        sourceInline?.updateViewport()
         refreshOverlay(); onViewportChange?()
     }
     override func scrollWheel(with event: NSEvent) {
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
-            queueMagnification(-event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.01 : 0.08),at: HoverEventLocation.point(for: event,in: self) ?? convert(event.locationInWindow,from: nil))
+            queueMagnification(wheelZoomDelta(event),at: HoverEventLocation.point(for: event,in: self) ?? convert(event.locationInWindow,from: nil))
         } else {
             if internalScrollView != nil { applyScroll(event) } else { super.scrollWheel(with: event) }
         }
@@ -4911,9 +6039,9 @@ private extension DocumentManager {
         if let item = selected { recordUndo(item,group: "bookmarks") }
         root.insertChild(node,at: root.numberOfChildren); selectedOutline = node; send(.refresh)
     }
-    func addBookmarkPrompt(parent: PDFOutline? = nil) {
-        guard let page = selected?.document.page(at: selected?.pageIndex ?? 0) else { return }
-        PDFDialogs.prompt(language == .ru ? "Новая закладка" : "New bookmark",fields: [(language == .ru ? "Название" : "Title","Page \((selected?.pageIndex ?? 0)+1)")]) { [weak self] values in
+    func addBookmarkPrompt(parent: PDFOutline? = nil, target: PDFPage? = nil) {
+        guard let page = target ?? selected?.document.page(at: selected?.pageIndex ?? 0) else { return }
+        PDFDialogs.prompt(language == .ru ? "Новая закладка" : "New bookmark",fields: [(language == .ru ? "Название" : "Title","Page \((page.document?.index(for: page) ?? 0)+1)")]) { [weak self] values in
             self?.addBookmark(title: values[0],page: page,parent: parent)
         }
     }
@@ -5242,21 +6370,48 @@ private extension PDFViewer.Coordinator {
             }; view.setNeedsDisplay(view.bounds); self.manager.send(.refresh)
         }
     }
-    func importImage(page: PDFPage?,view: PDFViewerView) {
+    func importImage(page: PDFPage?,view: PDFViewerView, point: CGPoint? = nil) {
         guard let page else { return }
         PDFDialogs.open([.image]) { [weak self,weak view] urls in
             guard let self,let view,let url = urls.first else { return }
             let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
             guard let image = NSImage(contentsOf: url),image.size.width > 0 else { return }
-            let crop = page.bounds(for: .cropBox),width = min(240,crop.width*0.7),height = min(crop.height*0.7,width*image.size.height/image.size.width)
-            guard let item = self.manager.selected,let cgImage = image.cgImage(forProposedRect: nil,context: nil,hints: nil) else { return }
-            let index = item.document.index(for: page),rect = CGRect(x: crop.midX-width/2,y: crop.midY-height/2,width: width,height: height)
-            do {
-                let data = try PDFSourceSession.insertingImage(data: self.sourceData(item),pageIndex: index,image: cgImage,bounds: rect)
-                try self.installSourceData(data,item: item,index: index,view: view,bounds: rect)
-                self.manager.selectedContent = PDFSourceSession.ContentObject(kind: "image",bounds: rect,pixelSize: CGSize(width: cgImage.width,height: cgImage.height)); self.manager.panels.select(.properties)
-            } catch { self.sourceError(error) }
+            guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            self.insertBitmap(cgImage, on: page, view: view, point: point, size: 240)
         }
+    }
+
+    func insertQR(page: PDFPage, view: PDFViewerView, point: CGPoint) {
+        let ru = manager.language == .ru
+        PDFDialogs.prompt(ru ? "Добавить QR-код" : "Add QR Code", fields: [(ru ? "Текст или ссылка" : "Text or URL", "")]) { [weak self, weak view] values in
+            guard let self, let view, let text = values.first, !text.isEmpty else { return }
+            guard let code = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(text.utf8)])?.outputImage else {
+                self.manager.say("Could not encode text.", "Не удалось закодировать текст.")
+                return
+            }
+            let bounds = code.extent.insetBy(dx: -4, dy: -4)
+            let padded = code.composited(over: CIImage(color: .white).cropped(to: bounds))
+            let scaled = padded.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+            guard let bitmap = CIContext().createCGImage(scaled, from: scaled.extent) else { return }
+            self.insertBitmap(bitmap, on: page, view: view, point: point, size: 144)
+        }
+    }
+
+    private func insertBitmap(_ cgImage: CGImage, on page: PDFPage, view: PDFViewerView, point: CGPoint?, size: CGFloat) {
+        guard let item = manager.selected, page.document === item.document, item.document.allowsDocumentChanges else { return }
+        let crop = page.bounds(for: .cropBox)
+        let ratio = CGFloat(cgImage.height) / CGFloat(cgImage.width)
+        let width = min(size, crop.width * 0.7, crop.height * 0.7 / ratio)
+        let height = width * ratio
+        let rect = CGRect(x: max(crop.minX, min((point?.x ?? crop.midX) - width/2, crop.maxX-width)),
+                          y: max(crop.minY, min((point?.y ?? crop.midY) - height/2, crop.maxY-height)),
+                          width: width, height: height)
+        let index = item.document.index(for: page)
+        do {
+            let data = try PDFSourceSession.insertingImage(data: self.sourceData(item),pageIndex: index,image: cgImage,bounds: rect)
+            try self.installSourceData(data,item: item,index: index,view: view,bounds: rect)
+            self.manager.selectedContent = PDFSourceSession.ContentObject(kind: "image",bounds: rect,pixelSize: CGSize(width: cgImage.width,height: cgImage.height)); self.manager.panels.select(.properties)
+        } catch { self.sourceError(error) }
     }
 }
 
@@ -5285,7 +6440,7 @@ private final class PDFWindowPool: NSObject,NSWindowDelegate {
         return focused[ObjectIdentifier(window)] ?? managers[ObjectIdentifier(window)]
     }
     func open(item: PDFDocumentItem? = nil) {
-        let window = NSWindow(contentRect: CGRect(x: 80,y: 80,width: 1280,height: 820),styleMask: [.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing: .buffered,defer: false)
+        let window = EditorWindow(contentRect: CGRect(x: 80,y: 80,width: 1280,height: 820),styleMask: [.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing: .buffered,defer: false)
         let manager = DocumentManager()
         if let item { manager.insertDocument(item) }
         managers[ObjectIdentifier(window)] = manager
@@ -5396,6 +6551,13 @@ private extension DocumentManager {
             if !redo && undo.canUndo { undo.undo(); return }
         }
         guard finishSourceEditing?() != false,let item = selected,let current = snapshot(item) else { return }
+        if !redo,let state = item.undoHistory.last,let id = state.drawingID {
+            guard let page = item.document.page(at: state.page),
+                  let annotation = page.annotations.first(where: { $0.value(forAnnotationKey: PDFAnnotationKey(rawValue: "/NM")) as? String == id }) else { return }
+            item.undoHistory.removeLast(); item.redoHistory.append(current)
+            page.removeAnnotation(annotation); selectedAnnotation = nil; item.historyGroup = ""
+            send(.refresh); return
+        }
         guard let state = redo ? item.redoHistory.popLast() : item.undoHistory.popLast(),let document = PDFDocument(data: state.data) else { return }
         if redo { item.undoHistory.append(current) } else { item.redoHistory.append(current) }
         AnnotationMetadata.restore(document)
@@ -5660,7 +6822,7 @@ private struct ThumbnailGestureRegion: NSViewRepresentable {
 @MainActor
 private final class ThumbnailGestureView: NSView {
     weak var manager: DocumentManager?
-    private var pendingValue: Double?
+    private var accumulatedZoom = 0.0
     private var scheduled = false
     private var detailWork: DispatchWorkItem?
     private let gestureID = UUID()
@@ -5676,24 +6838,26 @@ private final class ThumbnailGestureView: NSView {
         if !manager.thumbnailGestureActive { manager.thumbnailGestureActive = true }
         detailWork?.cancel()
         let owner = gestureID
-        let work = DispatchWorkItem { [weak manager] in
+        let work = DispatchWorkItem { [weak manager,weak self] in
+            self?.accumulatedZoom = 0
             guard manager?.thumbnailGestureOwner == owner else { return }
             manager?.thumbnailGestureOwner = nil
             if manager?.thumbnailGestureActive == true { manager?.thumbnailGestureActive = false }
         }
         detailWork = work; DispatchQueue.main.asyncAfter(deadline: .now()+0.18,execute: work)
-        pendingValue = Self.zoom((pendingValue ?? manager.thumbnailZoom),delta: delta)
+        accumulatedZoom += delta
         guard !scheduled else { return }; scheduled = true
         DispatchQueue.main.async { [weak self] in self?.flush() }
     }
     func flush() {
         scheduled = false
-        if let value = pendingValue { pendingValue = nil; manager?.thumbnailZoom = value }
+        guard abs(accumulatedZoom) >= 0.10 else { return }
+        manager?.stepColumns(accumulatedZoom > 0 ? -1 : 1)
+        accumulatedZoom = 0
     }
-    static func zoom(_ value: Double,delta: Double) -> Double { min(1,max(0,value+delta*0.75)) }
     func stop() {
         HoverGestureRouter.shared.unregister(self)
-        pendingValue = nil; scheduled = false
+        accumulatedZoom = 0; scheduled = false
         detailWork?.cancel(); detailWork = nil
         let owner = gestureID
         DispatchQueue.main.async { [weak manager] in
@@ -5784,7 +6948,7 @@ private final class HoverGestureRouter {
         let front = number > 0 ? number : nil
         let zooming = event.type == .magnify || event.modifierFlags.contains(.control) || event.modifierFlags.contains(.command)
         if zooming {
-            let delta = event.type == .magnify ? event.magnification : -event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.01 : 0.08)
+            let delta = event.type == .magnify ? event.magnification : wheelZoomDelta(event)
             return zoom(delta, at: screen, frontWindow: front)
         }
         if let (target, _) = target(at: screen, frontWindow: front), let pdf = target as? PDFViewerView,
@@ -5896,7 +7060,7 @@ private struct RecentPDFList: View {
                         }
                     }.padding(10).background(Palette.raised,in: RoundedRectangle(cornerRadius: 5)).contentShape(Rectangle())
                 }.buttonStyle(.plain).help((manager.language == .ru ? "Открыт: " : "Opened: ")+file.openedAt.formatted()+"\n"+file.path)
-                .contextMenu { Button(manager.language == .ru ? "Убрать из списка" : "Remove from list") { store.remove(file.id) } }
+                .contextMenu { Button(manager.language == .ru ? "Убрать из списка" : "Remove from list", systemImage: "minus.circle") { store.remove(file.id) } }
             }
         }.frame(maxWidth: 760).padding(.horizontal,24)
     }
@@ -5923,20 +7087,69 @@ private struct UpdateDialog: View {
     @ObservedObject var manager: DocumentManager
     @ObservedObject private var updates = AppUpdateController.shared
     private func label(_ en: String,_ ru: String) -> String { manager.language == .ru ? ru : en }
-    var body: some View {
-        VStack(alignment: .leading,spacing: 12) {
-            ScrollView { VStack(alignment: .leading,spacing: 12) {
-            Text(label("Updates","Обновления")).font(.title2)
-            Text(label("Installed version: ","Установлена версия: ")+updates.installed)
-            Toggle(label("Check automatically (every 6 hours)","Проверять автоматически (каждые 6 часов)"),isOn: $updates.automaticChecks)
-            Toggle(label("Download and install on quit","Загружать и устанавливать при выходе"),isOn: $updates.automaticInstall)
-            Text(label("Updates come from Davud77/BotPlus-PDF-Editor on GitHub. Current releases use ad-hoc signing and are not notarized.","Обновления загружаются из Davud77/BotPlus-PDF-Editor на GitHub. Текущие релизы подписаны ad-hoc и не нотарифицированы.")).font(.caption).foregroundStyle(.secondary)
-            Text(label("Installation requires one-time access to the installed app folder. Updates never interrupt editing. Open PDFs are restored from recovery copies on the next launch.","Для установки один раз выберите папку установленного приложения. Обновление не прерывает работу. Открытые PDF восстановятся из резервных копий при следующем запуске.")).font(.caption).foregroundStyle(.secondary)
-            if updates.checking { ProgressView(label("Checking GitHub Releases…","Проверка GitHub Releases…")) }
+    private var newer: Bool {
+        guard let release = updates.release else { return false }
+        return ReleaseUpdate.isNewer(release.tag_name,than: updates.installed)
+    }
+    private var status: String {
+        if updates.checking { return label("Checking for updates…","Проверяем обновления…") }
+        if updates.error != nil { return label("Update error","Ошибка обновления") }
+        guard let release = updates.release else { return label("Software updates","Обновления") }
+        return newer ? label("Version ","Доступна версия ") + release.version + label(" available","")
+                     : label("You’re up to date","Установлена актуальная версия")
+    }
+    private func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading,spacing: 12,content: content)
+            .frame(maxWidth: .infinity,alignment: .leading).padding(16)
+            .background(.background,in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.primary.opacity(0.09)))
+    }
+    private var settings: some View {
+        card {
+            Toggle(isOn: $updates.automaticChecks) {
+                Label(label("Check every 6 hours","Проверять каждые 6 часов"),systemImage: "clock.arrow.circlepath")
+                Spacer()
+            }
+            Divider()
+            Toggle(isOn: $updates.automaticInstall) {
+                Label(label("Download and install on quit","Загружать и устанавливать при выходе"),systemImage: "arrow.down.circle")
+                Spacer()
+            }
+            DisclosureGroup(label("Installation and signing","Установка и подпись")) {
+                Text(label("Updates come from Davud77/bp-pdf-editor on GitHub. Builds are ad-hoc signed and not notarized by Apple. Select the app folder once. Open PDFs are restored from recovery copies on next launch.","Источник — Davud77/bp-pdf-editor на GitHub. Сборки подписаны ad-hoc и не прошли нотарификацию Apple. Для установки один раз выберите папку приложения. При следующем запуске открытые PDF восстановятся из резервных копий."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false,vertical: true).padding(.top,5)
+            }
+        }.toggleStyle(.switch).controlSize(.small)
+    }
+    private func notes(_ release: ReleaseUpdate) -> some View {
+        let lines = (release.body ?? "").split(whereSeparator: { $0.isNewline }).map { $0.trimmingCharacters(in: .whitespaces) }
+        return card {
+            HStack {
+                Text(label("What’s new","Что нового")).font(.headline)
+                Text(release.version).font(.caption.bold()).foregroundStyle(.secondary)
+                Spacer()
+                if let url = release.pageURL {
+                    Link(destination: url) { Label("GitHub",systemImage: "arrow.up.right.square") }.font(.callout)
+                }
+            }
+            ForEach(lines.indices,id: \.self) { i in
+                let line = lines[i]
+                let heading = line.hasPrefix("#")
+                let bullet = line.hasPrefix("- ") || line.hasPrefix("* ")
+                let value = heading ? String(line.drop(while: { $0 == "#" || $0 == " " })) : String(line.dropFirst(bullet ? 2 : 0))
+                if !value.isEmpty && !value.hasPrefix("BotPlus PDF Editor —") {
+                    HStack(alignment: .firstTextBaseline,spacing: 9) {
+                        if bullet { Text("•").foregroundStyle(Color.accentColor).bold() }
+                        Text((try? AttributedString(markdown: value,options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(value))
+                            .font(heading ? .headline : .callout).lineSpacing(3).fixedSize(horizontal: false,vertical: true)
+                    }
+                }
+            }
+        }
+    }
+    private var controls: some View {
+        VStack(alignment: .leading,spacing: 10) {
             if let release = updates.release {
-                Text((ReleaseUpdate.isNewer(release.tag_name,than: updates.installed) ? label("Available version: ","Доступна версия: ") : label("Latest version: ","Последняя версия: "))+release.tag_name)
-                ScrollView { Text(verbatim: release.body ?? "").font(.system(size: 12)).frame(maxWidth: .infinity,alignment: .leading) }.frame(minHeight: 65,maxHeight: 160)
-                if let url = release.pageURL { Link(label("Open release","Открыть релиз"),destination: url) }
                 if ReleaseUpdate.isNewer(release.tag_name,than: updates.installed) {
                     HStack {
                         if updates.staged == nil {
@@ -5961,14 +7174,40 @@ private struct UpdateDialog: View {
             if let path = UserDefaults.standard.string(forKey: "BotPlus.update.previousApp") {
                 Button(label("Show previous app in Finder","Показать предыдущую сборку в Finder")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
             }
-            }.frame(maxWidth: .infinity,alignment: .leading) }
-            Spacer(minLength: 0)
-            HStack {
-                Button(label("Check again","Проверить снова")) { updates.check(manual: true) }.disabled(updates.checking || updates.progress != nil)
-                if updates.installationArmed { Button(label("Cancel installation","Отменить установку")) { updates.disarm() } }
-                Spacer(); Button(label("Close","Закрыть")) { manager.isUpdatePresented = false }.keyboardShortcut(.defaultAction)
+        }
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 68,height: 68)
+                VStack(alignment: .leading,spacing: 5) {
+                    Text("BotPlus PDF Editor  ·  " + updates.installed).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                    Text(status).font(.title2.bold())
+                }
+                Spacer()
+                if updates.checking { ProgressView().controlSize(.small) }
+                else {
+                    Image(systemName: updates.error != nil ? "exclamationmark.triangle.fill" : newer ? "arrow.down.circle.fill" : updates.release == nil ? "arrow.triangle.2.circlepath" : "checkmark.circle.fill")
+                        .font(.system(size: 30)).foregroundStyle(updates.error != nil ? Color.orange : newer || updates.release == nil ? Color.accentColor : Color.green)
+                }
+            }.padding(20).background(LinearGradient(colors: [Color.accentColor.opacity(0.13),Color.clear],startPoint: .topLeading,endPoint: .bottomTrailing))
+            ScrollView {
+                VStack(spacing: 14) {
+                    controls
+                    settings
+                    if let release = updates.release { notes(release) }
+                }.padding(.horizontal,22).padding(.bottom,20)
             }
-        }.padding(24).frame(width: 740,height: 640).background(Palette.ribbon).foregroundStyle(Palette.text).preferredColorScheme(manager.theme.colorScheme)
+            Divider()
+            HStack {
+                Button { updates.check(manual: true) } label: {
+                    Label(label("Check again","Проверить снова"),systemImage: "arrow.clockwise")
+                }.disabled(updates.checking || updates.progress != nil)
+                if updates.installationArmed { Button(label("Cancel installation","Отменить установку")) { updates.disarm() } }
+                Spacer()
+                Button(label("Close","Закрыть")) { manager.isUpdatePresented = false }.keyboardShortcut(.defaultAction)
+            }.padding(.horizontal,22).padding(.vertical,16)
+        }.frame(width: 630,height: 560).background(Color(nsColor: .windowBackgroundColor)).preferredColorScheme(manager.theme.colorScheme)
     }
 }
 
@@ -6423,7 +7662,7 @@ private extension PDFViewer.Coordinator {
     func restoreNavigation(_ offset: Int, view: PDFViewerView, item: PDFDocumentItem) {
         guard finishSourceEditor() else { return }
         navigationWork?.cancel(); navigationWork = nil
-        recordNavigation(view, item: item)
+        if offset < 0 { recordNavigation(view, item: item) }
         guard let location = item.navigation.move(offset), location.page < item.pageCount else { return }
         navigationRestoring = true; navigationGeneration &+= 1
         let generation = navigationGeneration
@@ -6544,10 +7783,10 @@ private extension PDFViewer.Coordinator {
             }
         }
     }
-    func copySnapshot(page: PDFPage, region: CGRect) {
+    func copySnapshot(page: PDFPage, region: CGRect, board: NSPasteboard = .general) {
         guard let item = manager.selected, item.document.allowsCopying, manager.operationTask == nil else { return }
         let index = item.document.index(for: page); guard index >= 0, index < item.pageCount else { return }
-        let manager = manager, id = UUID(), dpi = manager.snapshotDPI, transparent = manager.snapshotTransparent, clipboardRevision = NSPasteboard.general.changeCount
+        let manager = manager, id = UUID(), dpi = manager.snapshotDPI, transparent = manager.snapshotTransparent, clipboardRevision = board.changeCount
         manager.activeOperationID = id; manager.operationProgress = 0.1; manager.operationTitle = manager.language == .ru ? "Снимок области" : "Snapshot"
         manager.operationTask = Task { @MainActor in
             defer { manager.activeOperationID = nil; manager.operationProgress = nil; manager.operationTask = nil }
@@ -6555,13 +7794,14 @@ private extension PDFViewer.Coordinator {
                 let data = try manager.serializedData(item)
                 let worker = Task.detached(priority: .userInitiated) { try PDFSnapshotRenderer.render(data: data,index: index,region: region,dpi: dpi,transparent: transparent) }
                 let png = try await withTaskCancellationHandler(operation: { try await worker.value },onCancel: { worker.cancel() })
+                try Task.checkCancellation()
+                // A newer Copy action wins if rendering takes time.
+                guard board.changeCount == clipboardRevision else { return }
+                board.clearContents(); board.setData(png,forType: .png); manager.refreshClipboard(board: board)
                 let preview = try await Task.detached(priority: .utility) { try PDFSnapshotRenderer.preview(png) }.value
                 try Task.checkCancellation()
                 manager.snapshotPNG = png; manager.snapshotImage = NSImage(data: preview)
                 manager.snapshotSource = (item.id,index,region)
-                // A newer Copy action wins if rendering takes time.
-                guard NSPasteboard.general.changeCount == clipboardRevision else { return }
-                NSPasteboard.general.clearContents(); NSPasteboard.general.setData(png,forType: .png); manager.refreshClipboard()
             } catch is CancellationError { }
             catch { manager.say("Cannot capture the region. Reduce DPI or select a smaller area.","Не удалось создать снимок. Уменьшите DPI или выделенную область.") }
         }
@@ -6654,6 +7894,11 @@ private extension PDFViewer.Coordinator {
         case "bookmarkJSON": exportBookmarkTree(item)
         case "bookmarkFromFile": importBookmarkTree(item,view: view)
         case "bookmarkHTML": exportBookmarkHTML(item)
+        case "snapshotVisible":
+            if let page = view.currentPage ?? view.visiblePages.first {
+                let area = view.convert(view.visibleRect, to: page).intersection(page.bounds(for: view.displayBox))
+                if !area.isEmpty { copySnapshot(page: page, region: area) }
+            }
         case "snapshotRegion": showSnapshotRegion(item: item)
         case "snapshotAgain": if let source = manager.snapshotSource,source.id == item.id,let page = item.document.page(at: source.page) { copySnapshot(page: page,region: source.region) }
         case "snapshotObject":
@@ -6866,6 +8111,105 @@ private extension PDFViewer.Coordinator {
 }
 
 @MainActor private extension DocumentManager {
+    func dragSource(_ payload: String, target: PDFDocumentItem) -> (PDFDocumentItem, [Int])? {
+        guard payload.utf8.count < 100_000 else { return nil }
+        let parts = payload.components(separatedBy: "|")
+        guard parts.count == 3, let source = documents.first(where: { $0.id.uuidString == parts[0] }),
+              let revision = Int(parts[2]), source.store.revision == revision,
+              target.store !== source.store, documents.contains(where: { $0 === target }),
+              source.document.allowsCopying, !target.document.isLocked,
+              target.document.allowsDocumentAssembly || target.document.allowsDocumentChanges else { return nil }
+        let tokens = parts[1].components(separatedBy: ",")
+        let pages = Set(tokens.compactMap(Int.init)).sorted()
+        guard pages.count == tokens.count, !pages.isEmpty, pages.allSatisfy({ (0..<source.pageCount).contains($0) }) else { return nil }
+        return (source, pages)
+    }
+
+    func dropOnTab(_ payload: String, target: PDFDocumentItem, before index: Int? = nil, choose: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }) {
+        guard let (source, pages) = dragSource(payload, target: target) else { return }
+        let revision = source.store.revision
+        let targetRevision = target.store.revision
+        let ru = language == .ru
+        let alert = NSAlert()
+        alert.messageText = ru ? "Добавить страницы в «\(target.filename)»?" : "Add pages to “\(target.filename)”?"
+        let position = min(target.pageCount, max(0,index ?? target.pageCount))
+        alert.informativeText = ru ? "Страниц: \(pages.count). Первая вставленная страница — \(position+1). При перемещении страницы удалятся из «\(source.filename)»." : "Insert \(pages.count) pages starting at page \(position+1). Moving removes them from “\(source.filename)”."
+        alert.addButton(withTitle: ru ? "Копировать" : "Copy")
+        alert.addButton(withTitle: ru ? "Переместить" : "Move").isEnabled = pages.count < source.pageCount && (source.document.allowsDocumentAssembly || source.document.allowsDocumentChanges)
+        alert.addButton(withTitle: ru ? "Отмена" : "Cancel").keyEquivalent = "\u{1b}"
+        let response = choose(alert)
+        guard response == .alertFirstButtonReturn || response == .alertSecondButtonReturn,
+              finishSourceEditing?() != false, source.store.revision == revision, target.store.revision == targetRevision else { return }
+        transferPages(pages, to: target, move: response == .alertSecondButtonReturn, from: source, before: position)
+    }
+
+    func transferPages(_ pages: [Int], to target: PDFDocumentItem, move: Bool, from original: PDFDocumentItem? = nil, before index: Int? = nil) {
+        guard let source = original ?? selected, documents.contains(where: { $0 === source }), source.store !== target.store, documents.contains(where: { $0 === target }),
+              source.document.allowsCopying, !target.document.isLocked, target.document.allowsDocumentAssembly || target.document.allowsDocumentChanges,
+              !pages.isEmpty, pages == Set(pages).sorted(), pages.first! >= 0, pages.last! < source.pageCount,
+              !move || (pages.count < source.pageCount && (source.document.allowsDocumentAssembly || source.document.allowsDocumentChanges)) else { return }
+        do {
+            let data = try PDFSubsetBuilder.build(source.document, indices: pages)
+            guard let subset = PDFDocument(data: data), subset.pageCount == pages.count else { throw CocoaError(.fileReadCorruptFile) }
+            let start = min(target.pageCount, max(0,index ?? target.pageCount))
+            let group = UUID().uuidString
+            recordUndo(target, group: group)
+            guard target.historyGroup == group else { throw CocoaError(.fileWriteUnknown) }
+            if move {
+                recordUndo(source, group: group)
+                guard source.historyGroup == group else { throw CocoaError(.fileWriteUnknown) }
+            }
+            guard insertPages(subset, into: target, at: start) else { throw CocoaError(.fileReadCorruptFile) }
+            target.selectedPages = Set(start..<(start+pages.count))
+            target.pageIndex = start
+            target.navigation.reset()
+            target.store.revision &+= 1
+            if move {
+                removePages(pages, from: source)
+                source.navigation.reset()
+                source.store.revision &+= 1
+            }
+            select(target.id)
+            reloadTransferredPages?(target)
+            navigate(to: start)
+        } catch { say("Could not transfer pages.", "Не удалось перенести страницы.") }
+    }
+
+    func insertPages(_ document: PDFDocument, into item: PDFDocumentItem, at target: Int) -> Bool {
+        AnnotationMetadata.restore(document)
+        var copies: [PDFPage] = []
+        for offset in 0..<document.pageCount {
+            guard let source = document.page(at: offset),let copy = source.copy() as? PDFPage else { return false }
+            AnnotationMetadata.copy(from: source,to: copy); copies.append(copy)
+        }
+        for (offset, copy) in copies.enumerated() { item.document.insert(copy, at: target + offset) }
+        for offset in 0..<document.pageCount {
+            guard let source = document.page(at: offset),let copy = item.document.page(at: target+offset) else { continue }
+            let originals = source.annotations.filter { !AnnotationMetadata.isContainer($0) },duplicates = copy.annotations.filter { !AnnotationMetadata.isContainer($0) }
+            for (a,b) in zip(originals,duplicates) {
+                guard let destination = (a.action as? PDFActionGoTo)?.destination ?? a.destination,let page = destination.page else { continue }
+                let local = document.index(for: page)
+                if local >= 0,local < document.pageCount,let actual = item.document.page(at: target+local) { let value = PDFDestination(page: actual,at: destination.point); value.zoom = destination.zoom; b.destination = value; b.action = PDFActionGoTo(destination: value) }
+            }
+        }
+        if let bookmarks = PDFBookmarkStore.capture(document),!bookmarks.isEmpty {
+            func shifted(_ record: PDFBookmarkStore.Record) -> PDFBookmarkStore.Record { PDFBookmarkStore.Record(title: record.title,page: record.page.map { $0+target },point: record.point,zoom: record.zoom,action: record.action,children: record.children.map(shifted)) }
+            PDFBookmarkStore.restore((PDFBookmarkStore.capture(item.document) ?? [])+bookmarks.map(shifted),on: item.document)
+        }
+        return true
+    }
+
+    func removePages(_ indices: [Int], from item: PDFDocumentItem) {
+        let document = item.document
+        let removed = Set(indices.compactMap { document.page(at: $0).map(ObjectIdentifier.init) })
+        for node in bookmarkNodes(document.outlineRoot) { if let page = node.destination?.page,removed.contains(ObjectIdentifier(page)) { node.destination = nil; node.action = nil } }
+        for index in 0..<document.pageCount { for link in document.page(at: index)?.annotations ?? [] {
+            if let destination = (link.action as? PDFActionGoTo)?.destination,let page = destination.page,removed.contains(ObjectIdentifier(page)) { link.action = nil; link.destination = nil }
+        } }
+        for index in indices.reversed() { document.removePage(at: index) }
+        item.pageIndex = min(indices[0],item.pageCount-1); item.selectedPages = [item.pageIndex]
+    }
+
     var thumbnailPages: [Int] { guard let item = selected else { return [] }; let values = item.selectedPages.filter { $0 >= 0 && $0 < item.pageCount }.sorted(); return values.isEmpty ? [item.pageIndex] : values }
     func canThumbnailCommand(_ action: String, selectionCount: Int? = nil) -> Bool {
         guard let item = selected, item.pageCount > 0 else { return false }
@@ -6931,14 +8275,8 @@ private extension PDFViewer.Coordinator {
         guard document.allowsDocumentAssembly || document.allowsDocumentChanges, finishSourceEditor() else { return }
         if action == "delete" || action == "cut" {
             guard indices.count < item.pageCount else { manager.say("At least one page must remain.","В документе должна остаться хотя бы одна страница."); return }
-            let removed = Set(indices.compactMap { document.page(at: $0).map(ObjectIdentifier.init) })
             manager.recordUndo(item,group: "pageBatchDelete")
-            for node in manager.bookmarkNodes() { if let page = node.destination?.page,removed.contains(ObjectIdentifier(page)) { node.destination = nil; node.action = nil } }
-            for index in 0..<document.pageCount { for link in document.page(at: index)?.annotations ?? [] {
-                if let destination = (link.action as? PDFActionGoTo)?.destination,let page = destination.page,removed.contains(ObjectIdentifier(page)) { link.action = nil; link.destination = nil }
-            } }
-            for index in indices.reversed() { document.removePage(at: index) }
-            item.pageIndex = min(indices[0],item.pageCount-1); item.selectedPages = [item.pageIndex]
+            manager.removePages(indices, from: item)
         } else if action == "duplicate" {
             let copies = indices.compactMap { index -> PDFPage? in guard let source = document.page(at: index),let copy = source.copy() as? PDFPage else { return nil }; AnnotationMetadata.copy(from: source,to: copy); return copy }
             guard copies.count == indices.count else { return }
@@ -6970,6 +8308,7 @@ private extension PDFViewer.Coordinator {
 }
 
 private struct WorkspaceSheets: ViewModifier {
+    @AppStorage("invertWheelZoom") private var invertWheelZoom = false
     @ObservedObject var manager: DocumentManager
     func body(content: Content) -> some View {
         content
@@ -7027,10 +8366,14 @@ private struct WorkspaceSheets: ViewModifier {
         .sheet(item: $manager.spellRequest) { PDFSpellResults(request: $0).preferredColorScheme(manager.theme.colorScheme) }
         .sheet(isPresented: $manager.isSpacingPresented) {
             VStack(alignment: .leading,spacing: 20) {
-                Text(manager.language == .ru ? "Расстояние между страницами" : "Page spacing").font(.title2)
+                Text(manager.language == .ru ? "Настройки" : "Settings").font(.title2)
+                Toggle(manager.language == .ru ? "Показывать сетку" : "Show grid", isOn: $manager.gridVisible)
+                Toggle(manager.language == .ru ? "Показывать линейки" : "Show rulers", isOn: $manager.rulersVisible)
+                Toggle(manager.language == .ru ? "Инвертировать масштабирование колёсиком мыши" : "Invert mouse wheel zoom", isOn: $invertWheelZoom)
+                Text(manager.language == .ru ? "Расстояние между страницами" : "Page spacing")
                 HStack { Slider(value: $manager.pageGap,in: 0...40,step: 1); Text("\(Int(manager.pageGap)) pt").monospacedDigit().frame(width: 55) }
                 Text(manager.language == .ru ? "Сохраняется для новых окон. Масштаб PDF и размеры страниц не изменяются." : "Saved for new windows. PDF zoom and page sizes stay unchanged.").font(.caption)
-                HStack { Button(manager.language == .ru ? "Сбросить" : "Reset") { manager.pageGap = 4 }; Spacer(); Button(manager.language == .ru ? "Готово" : "Done") { manager.isSpacingPresented = false } }
+                HStack { Button(manager.language == .ru ? "Сбросить" : "Reset") { manager.pageGap = 4; invertWheelZoom = false; manager.gridVisible = false; manager.rulersVisible = false }; Spacer(); Button(manager.language == .ru ? "Готово" : "Done") { manager.isSpacingPresented = false } }
             }.padding(24).frame(width: 450).preferredColorScheme(manager.theme.colorScheme)
         }
         .alert(manager.language == .ru ? "Сообщение" : "Notice", isPresented: Binding(
@@ -7129,6 +8472,7 @@ private struct ActivePanelBody: View {
         }
     }
     func saveForClosing(_ item: PDFDocumentItem,to url: URL) throws {
+        if !item.isUntitled && url.standardizedFileURL == item.url.standardizedFileURL && item.store.externallyChanged { throw CocoaError(.fileWriteFileExists) }
         try PDFDocumentSerializer.write(try serializedData(item),to: url)
         item.url = url; item.isUntitled = false
         item.store.savedRevision = item.store.revision; item.store.savedStamp = PDFDocumentState.stamp(item.document)

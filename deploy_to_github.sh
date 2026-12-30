@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPOSITORY_URL="https://github.com/Davud77/BotPlus-PDF-Editor.git"
+REPOSITORY_URL="https://github.com/Davud77/bp-pdf-editor.git"
 COMMIT_MESSAGE="feat: initial release of BotPlus PDF Editor for macOS"
 PUSH=false
 CREATE_REMOTE=false
@@ -11,7 +11,7 @@ usage() {
 Usage: ./deploy_to_github.sh [--push] [--create-remote] [--help]
 
 Initializes this project as a local Git repository, stages and commits its files,
-sets origin to Davud77/BotPlus-PDF-Editor, and names the default branch main.
+sets origin to Davud77/bp-pdf-editor, and names the default branch main.
 Pass --push to publish the branch to the configured GitHub repository.
 Pass --create-remote to create the GitHub repository with gh before pushing.
 EOF
@@ -63,7 +63,7 @@ if [[ "$PUSH" == true ]]; then
       printf '%s\n' '--create-remote requires GitHub CLI (gh). Install it and run gh auth login first.' >&2
       exit 1
     fi
-    gh repo create Davud77/BotPlus-PDF-Editor
+    gh repo create Davud77/bp-pdf-editor
   fi
   git push --set-upstream origin main
 else

@@ -47,3 +47,7 @@ performance*.json
 
 # Local deliverables and development previews
 outputs/
+
+# Private local PDF corpus and test outputs
+/Тестовая папка/
+/.local-tests/

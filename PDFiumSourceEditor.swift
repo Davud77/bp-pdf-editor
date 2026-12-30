@@ -110,8 +110,9 @@ final class PDFSourceSession {
         let leading: CGFloat
         let attributedText: NSAttributedString
     }
-    static func documentFonts(data: Data) throws -> [String] { try PDFFontCatalog.names(in: data) }
+    static func documentFonts(data: Data, pageIndex: Int? = nil) throws -> [String] { try PDFFontCatalog.names(in: data, pageIndex: pageIndex) }
     struct BlockDescriptor {
+        let objectIndices: Set<Int>
         let snapshot: Snapshot
         let point: CGPoint
     }
@@ -142,7 +143,8 @@ final class PDFSourceSession {
         let glyphs: [Glyph]
     }
     private struct GlyphKey: Hashable { let unicode: UInt32; let x: Int; let y: Int }
-    private struct LayoutIndex {
+    private final class LayoutIndex {
+        var fonts: [String:URL] = [:]
         let records: [LayoutRecord]
         let points: [String: [GlyphKey: [CGPoint]]]
         let candidates: [GlyphKey: Set<String>]
@@ -265,7 +267,7 @@ final class PDFSourceSession {
                 let point = CGPoint(x: seed.bounds.midX,y: seed.bounds.midY)
                 guard let session = try? makeSession(handle: handle,all: group,seed: seed,point: point,reference: basis,cachedLines: lines) else { continue }
                 for fragment in session.fragments { consumed.insert(UInt(bitPattern: fragment.object)) }
-                result.append(BlockDescriptor(snapshot: session.snapshot,point: point))
+                result.append(BlockDescriptor(objectIndices: session.fragments.allSatisfy { $0.parent == nil } ? Set(session.fragments.map(\.rootIndex)) : [],snapshot: session.snapshot,point: point))
             }
         }
         return result
@@ -400,12 +402,19 @@ final class PDFSourceSession {
     private static func attributed(_ text: String,styles: [Style],leading: CGFloat) -> NSAttributedString {
         let result = NSMutableAttributedString(string: text)
         var offset = 0
-        for (character,style) in zip(text,styles) {
-            let name = CTFontCopyPostScriptName(style.font) as String
-            let font = NSFont(name: name,size: style.size) ?? NSFont.systemFont(ofSize: style.size)
-            let length = String(character).utf16.count
-            result.addAttributes([.font: font,.foregroundColor: style.color],range: NSRange(location: offset,length: length)); offset += length
+        var previous: Style?
+        var runStart = 0
+        @MainActor func flush(_ style: Style) {
+            let range = NSRange(location: runStart,length: offset-runStart)
+            result.addAttributes([.font: style.font as NSFont,.foregroundColor: style.color],range: range)
+            runStart = offset
         }
+        for (character,style) in zip(text,styles) {
+            if let previous, previous.size != style.size || previous.url != style.url || !previous.color.isEqual(style.color) { flush(previous) }
+            previous = style
+            offset += character.utf16.count
+        }
+        if let previous { flush(previous) }
         let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = leading
         result.addAttribute(.paragraphStyle,value: paragraph,range: NSRange(location: 0,length: result.length))
         return result
@@ -714,8 +723,8 @@ final class PDFSourceSession {
         let mode = FPDFTextObj_GetTextRenderMode(object)
         // Clipping text also controls other artwork; do not destructively rewrite it.
         guard mode == FPDF_TEXTRENDERMODE_FILL || mode == FPDF_TEXTRENDERMODE_STROKE || mode == FPDF_TEXTRENDERMODE_FILL_STROKE else { return }
-        guard let rect = bounds(object), let rawText = try? text(of: object,in: textPage), !rawText.isEmpty else { return }
-        let text = readings?[UInt(bitPattern: object)].map(uniqueText) ?? rawText
+        guard let rect = bounds(object) else { return }
+        let text = readings?[UInt(bitPattern: object)].map(uniqueText) ?? (try? text(of: object,in: textPage)) ?? ""
         guard !text.isEmpty else { return }
         var local = identity
         guard FPDFPageObj_GetMatrix(object,&local) != 0 else { return }
@@ -724,7 +733,9 @@ final class PDFSourceSession {
         var size: Float = 12; _ = FPDFTextObj_GetFontSize(object,&size)
         let physicalSize = CGFloat(size*scale)
         effective.a /= scale; effective.b /= scale; effective.c /= scale; effective.d /= scale
-        guard let url = try? systemFontURL(fontName(of: object)) else { return }
+        let name = fontName(of: object)
+        guard let url = layouts?.fonts[name] ?? (try? systemFontURL(name)) else { return }
+        layouts?.fonts[name] = url
         var r: UInt32 = 0, g: UInt32 = 0, b: UInt32 = 0, a: UInt32 = 255
         _ = FPDFPageObj_GetFillColor(object,&r,&g,&b,&a)
         let color = NSColor(calibratedRed: CGFloat(r)/255,green: CGFloat(g)/255,blue: CGFloat(b)/255,alpha: CGFloat(a)/255)
@@ -1071,12 +1082,12 @@ enum PDFFontCatalog {
             let descriptor = CTFontDescriptorCreateWithAttributes([kCTFontURLAttribute: url] as CFDictionary)
             let font = CTFontCreateWithFontDescriptor(descriptor,size,nil)
             guard CTFontCopyTable(font,0x636d6170,CTFontTableOptions(rawValue: 0)) != nil else { return nil }
-            return NSFont(name: CTFontCopyPostScriptName(font) as String,size: size)
+            return font as NSFont
         }
         if let exact = NSFont(name: name,size: size) { return exact }
         return NSFontManager.shared.font(withFamily: name,traits: [],weight: 5,size: size)
     }
-    static func names(in data: Data) throws -> [String] {
+    static func names(in data: Data, pageIndex: Int? = nil) throws -> [String] {
         _ = PDFiumRuntime.ready
         let storage = data as NSData
         guard let document = FPDF_LoadMemDocument64(storage.bytes,storage.length,nil) else { throw PDFSourceError.document }
@@ -1090,7 +1101,7 @@ enum PDFFontCatalog {
                     if let child = FPDFFormObj_GetObject(object,UInt(index)) { scan(child,depth: depth+1) }
                 }
             }
-            guard let font = FPDFTextObj_GetFont(object) else { return }
+            guard FPDFPageObj_GetType(object) == FPDF_PAGEOBJ_TEXT, let font = FPDFTextObj_GetFont(object) else { return }
             let count = FPDFFont_GetBaseFontName(font,nil,0)
             guard count > 1 && count < 16_384 else { return }
             var buffer = [CChar](repeating: 0,count: count)
@@ -1117,7 +1128,7 @@ enum PDFFontCatalog {
             }
             _ = CTFontManagerRegisterGraphicsFont(graphics,&error)
         }
-        for index in 0..<max(0,FPDF_GetPageCount(document)) {
+        for index in 0..<max(0,FPDF_GetPageCount(document)) where pageIndex == nil || Int(index) == pageIndex {
             guard let page = FPDF_LoadPage(document,index) else { continue }
             for objectIndex in 0..<max(0,FPDFPage_CountObjects(page)) {
                 if let object = FPDFPage_GetObject(page,objectIndex) { scan(object,depth: 0) }
@@ -1450,17 +1461,42 @@ final class PDFContentSession {
         var page: FPDF_PAGE? = handle.page
         guard FPDFImageObj_SetBitmap(&page,1,object,bitmap) != 0 else { throw PDFSourceError.content }
     }
-    func clipboard(index: Int) throws -> Clipboard {
-        guard let info = info(index) else { throw PDFSourceError.content }
+    // Resolve all objects before modifying the private document. A single
+    // regenerate/save keeps the operation atomic even for large selections.
+    func editGroup(_ indices: Set<Int>, translation: CGPoint?) throws -> Data {
+        guard !used, !indices.isEmpty else { throw PDFSourceError.content }
+        let targets = indices.sorted(by: >).compactMap { object($0) }
+        guard targets.count == indices.count else { throw PDFSourceError.content }
+        used = true
+        handle.closeTextPage()
+        for target in targets {
+            if let delta = translation {
+                guard delta.x.isFinite, delta.y.isFinite, abs(delta.x)<1e6, abs(delta.y)<1e6 else { throw PDFSourceError.content }
+                var matrix = FS_MATRIX(a: 1,b: 0,c: 0,d: 1,e: Float(delta.x),f: Float(delta.y))
+                guard FPDFPageObj_TransformF(target,&matrix) != 0 else { throw PDFSourceError.content }
+            } else {
+                guard FPDFPage_RemoveObject(handle.page,target) != 0 else { throw PDFSourceError.content }
+                FPDFPageObj_Destroy(target)
+            }
+        }
+        guard FPDFPage_GenerateContent(handle.page) != 0 else { throw PDFSourceError.content }
+        return try serialized()
+    }
+
+    func clipboard(index: Int) throws -> Clipboard { try clipboard(indices: [index]) }
+    func clipboard(indices: Set<Int>) throws -> Clipboard {
+        let objects = indices.compactMap { info($0) }
+        guard !objects.isEmpty, objects.count == indices.count else { throw PDFSourceError.content }
+        let area = objects.reduce(CGRect.null) { $0.union($1.bounds) }
         let copy = try PDFContentSession(data: data,pageIndex: pageIndex)
         copy.handle.closeTextPage()
-        for i in 0..<max(0,FPDFPage_CountObjects(copy.handle.page)) where Int(i) != index {
+        for i in 0..<max(0,FPDFPage_CountObjects(copy.handle.page)) where !indices.contains(Int(i)) {
             if let object = FPDFPage_GetObject(copy.handle.page,i) { guard FPDFPageObj_SetIsActive(object,0) != 0 else { throw PDFSourceError.content } }
         }
         for i in (0..<max(0,FPDFPage_GetAnnotCount(copy.handle.page))).reversed() { _ = FPDFPage_RemoveAnnot(copy.handle.page,i) }
         FPDFPage_SetRotation(copy.handle.page,0)
-        FPDFPage_SetCropBox(copy.handle.page,Float(info.bounds.minX),Float(info.bounds.minY),Float(info.bounds.maxX),Float(info.bounds.maxY))
-        FPDFPage_SetMediaBox(copy.handle.page,Float(info.bounds.minX),Float(info.bounds.minY),Float(info.bounds.maxX),Float(info.bounds.maxY))
+        FPDFPage_SetCropBox(copy.handle.page,Float(area.minX),Float(area.minY),Float(area.maxX),Float(area.maxY))
+        FPDFPage_SetMediaBox(copy.handle.page,Float(area.minX),Float(area.minY),Float(area.maxX),Float(area.maxY))
         guard FPDFPage_GenerateContent(copy.handle.page) != 0,let target = FPDF_CreateNewDocument() else { throw PDFSourceError.content }
         defer { FPDF_CloseDocument(target) }
         var index = Int32(pageIndex)
@@ -1468,7 +1504,7 @@ final class PDFContentSession {
         var count = 0
         guard let memory = BotPlusPDFium_SaveDocument(target,&count),count > 0,count <= 64*1024*1024 else { throw PDFSourceError.save }
         defer { BotPlusPDFium_Free(memory) }
-        return Clipboard(pdf: Data(bytes: memory,count: count),bounds: info.bounds)
+        return Clipboard(pdf: Data(bytes: memory,count: count),bounds: area)
     }
     func pasting(_ clipboard: Clipboard,at point: CGPoint) throws -> Data {
         guard !used,clipboard.pdf.count <= 64*1024*1024 else { throw PDFSourceError.content }

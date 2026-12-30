@@ -2,6 +2,16 @@
 import AppKit
 import SwiftUI
 
+extension NSMenuItem {
+    @MainActor func setPDFContextIcon(_ symbol: String) {
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
+        #if compiler(>=6.4)
+        if #available(macOS 27.0, *) { preferredImageVisibility = .visible }
+        #endif
+    }
+}
+
 @MainActor protocol PDFThumbnailCommandTarget: AnyObject {
     var thumbnailDocumentID: UUID? { get }
     func canPerformThumbnailCommand(_ action: String) -> Bool
@@ -11,13 +21,14 @@ import SwiftUI
 /// Native selection, rubber-band tracking, scrolling and drag destinations share
 /// a single responder. No gesture recognizer competes with the scroll view.
 @MainActor struct PDFThumbnailGrid: NSViewRepresentable {
+    static var draggingPages = false
     static let dragType = NSPasteboard.PasteboardType("com.botplus.pdf.page-drag")
     let documentID: UUID
     let revision: Int
     let pageCount: Int
     let currentPage: Int
     let selected: Set<Int>
-    let zoom: Double
+    let columns: Int
     let interactive: Bool
     let logicalLabels: Bool
     let russian: Bool
@@ -29,6 +40,9 @@ import SwiftUI
     let selectionChanged: (Set<Int>, Int?) -> Void
     let focus: (NSWindow?) -> Void
     let acceptDrop: (String, Int) -> Bool
+    var viewports: [Int:CGRect] = [:]
+    var pan: ((Int, CGPoint) -> Void)?
+    var capacityChanged: ((Int) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
@@ -89,25 +103,30 @@ import SwiftUI
             let changedContent = changedDocument || previous.revision != value.revision || previous.pageCount != value.pageCount
             if changedContent { ratios.removeAll(); grid.rangeAnchor = nil; grid.rangeBase = nil }
             grid.columns = columnCount
-            if changedContent || !hasLoaded { grid.reloadData(); hasLoaded = true }
+            if changedDocument || previous.pageCount != value.pageCount || !hasLoaded { grid.reloadData(); hasLoaded = true }
             if changedDocument { grid.focusIndex = value.currentPage }
             if let focus = grid.focusIndex, !(0..<value.pageCount).contains(focus) { grid.focusIndex = value.currentPage }
             let selection = Set(value.selected.filter { (0..<value.pageCount).contains($0) }.map { IndexPath(item: $0, section: 0) })
             if (!selectionScheduled || value.selected != previous.selected || changedContent), grid.selectionIndexPaths != selection {
                 grid.selectionIndexPaths = selection
             }
-            if changedContent || previous.zoom != value.zoom { grid.collectionViewLayout?.invalidateLayout() }
+            if changedContent || previous.columns != value.columns { grid.collectionViewLayout?.invalidateLayout() }
             // Reconfigure visible items only. AppKit owns reuse and offscreen items.
-            if changedContent || previous.zoom != value.zoom || previous.interactive != value.interactive ||
+            if changedContent || previous.columns != value.columns || previous.interactive != value.interactive ||
                 previous.currentPage != value.currentPage || previous.logicalLabels != value.logicalLabels || previous.russian != value.russian {
                 refreshVisible()
             }
-            if changedDocument || previous.currentPage != value.currentPage {
+            if previous.viewports != value.viewports {
+                for path in grid.indexPathsForVisibleItems() {
+                    (grid.item(at: path) as? ThumbnailItem)?.preview.viewport = value.viewports[path.item]
+                }
+            }
+            if changedDocument || previous.columns != value.columns || previous.currentPage != value.currentPage {
                 let identity = value.documentID, index = value.currentPage
                 DispatchQueue.main.async { [weak self, weak grid] in
                     guard let self, let grid, self.configuration.documentID == identity,
                           (0..<self.configuration.pageCount).contains(index) else { return }
-                    grid.scrollToItems(at: [IndexPath(item: index, section: 0)], scrollPosition: .nearestHorizontalEdge)
+                    grid.scrollToItems(at: [IndexPath(item: index, section: 0)], scrollPosition: .nearestVerticalEdge)
                 }
             }
         }
@@ -115,11 +134,10 @@ import SwiftUI
             let available = max(44, (grid?.enclosingScrollView?.contentSize.width ?? 220) - 16)
             return max(44, floor((available - CGFloat(columnCount - 1) * 8) / CGFloat(columnCount)))
         }
-        var columnCount: Int {
-            let available = max(44, (grid?.enclosingScrollView?.contentSize.width ?? 220) - 16)
-            let target = 44 + (available - 44) * CGFloat(min(1, max(0, configuration.zoom)))
-            return max(1, Int((available + 8) / (target + 8)))
+        var capacity: Int {
+            max(1, Int(((grid?.enclosingScrollView?.contentSize.width ?? 220) - 8) / 52))
         }
+        var columnCount: Int { min(capacity,max(1,configuration.columns)) }
         func refreshVisible() {
             guard let grid else { return }
             for path in grid.indexPathsForVisibleItems() {
@@ -129,6 +147,7 @@ import SwiftUI
         private func configure(_ item: ThumbnailItem, index: Int) {
             guard (0..<configuration.pageCount).contains(index) else { return }
             item.preview.image = configuration.image(index, itemWidth)
+            item.preview.viewport = configuration.viewports[index]
             item.caption.stringValue = configuration.label(index)
             item.view.toolTip = configuration.russian
                 ? "Страница \(index + 1) · \(configuration.label(index))"
@@ -169,6 +188,15 @@ import SwiftUI
                 self.configuration.selectionChanged(indices, focus)
             }
         }
+        func collectionView(_ collectionView: NSCollectionView, canDragItemsAt indexPaths: Set<IndexPath>, with event: NSEvent) -> Bool {
+            !indexPaths.isEmpty && configuration.canCommand("copy")
+        }
+        func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forItemsAt indexPaths: Set<IndexPath>) {
+            PDFThumbnailGrid.draggingPages = true
+        }
+        func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, dragOperation operation: NSDragOperation) {
+            PDFThumbnailGrid.draggingPages = false
+        }
         func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> (any NSPasteboardWriting)? {
             let selected = collectionView.selectionIndexPaths.map(\.item).sorted()
             let indices = selected.contains(indexPath.item) ? selected : [indexPath.item]
@@ -186,7 +214,7 @@ import SwiftUI
             proposedDropOperation.pointee = .before
             let proposed = proposedDropIndexPath.pointee as IndexPath
             proposedDropIndexPath.pointee = IndexPath(item: min(configuration.pageCount, max(0, proposed.item)), section: 0) as NSIndexPath
-            return (draggingInfo.draggingSource as? NSCollectionView) === collectionView ? .move : .copy
+            return draggingInfo.draggingPasteboard.string(forType: PDFThumbnailGrid.dragType)?.hasPrefix(configuration.documentID.uuidString + "|") == true ? .move : .copy
         }
         func collectionView(_ collectionView: NSCollectionView, acceptDrop draggingInfo: any NSDraggingInfo,
                             indexPath: IndexPath, dropOperation: NSCollectionView.DropOperation) -> Bool {
@@ -239,16 +267,54 @@ import SwiftUI
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.refreshScheduled = false
+                if let owner = self.owner { owner.configuration.capacityChanged?(owner.capacity) }
                 self.owner?.refreshVisible()
             }
         }
+        private var selectionBox: (start: CGPoint, base: Set<IndexPath>, overlay: NSView)?
+        override func mouseDragged(with event: NSEvent) {
+            guard let box = selectionBox else { super.mouseDragged(with: event); return }
+            autoscroll(with: event)
+            let end = convert(event.locationInWindow,from: nil)
+            let area = CGRect(x: box.start.x,y: box.start.y,width: end.x-box.start.x,height: end.y-box.start.y).standardized
+            let crossing = abs(end.y-box.start.y) < 1 ? end.x < box.start.x : (end.y < box.start.y) == isFlipped
+            let color = crossing ? NSColor.systemGreen : .systemBlue
+            box.overlay.frame = area
+            box.overlay.layer?.backgroundColor = color.withAlphaComponent(0.12).cgColor
+            box.overlay.layer?.borderColor = color.cgColor
+            let cells = collectionViewLayout?.layoutAttributesForElements(in: area) ?? []
+            selectionIndexPaths = box.base.union(cells.compactMap { cell -> IndexPath? in
+                guard cell.representedElementCategory == .item,
+                      crossing ? area.intersects(cell.frame) : area.contains(cell.frame) else { return nil }
+                return cell.indexPath
+            })
+        }
+        override func mouseUp(with event: NSEvent) {
+            guard let box = selectionBox else { super.mouseUp(with: event); return }
+            box.overlay.removeFromSuperview()
+            selectionBox = nil
+            owner?.scheduleSelection()
+        }
         override func mouseDown(with event: NSEvent) {
             let index = indexPathForItem(at: convert(event.locationInWindow, from: nil))?.item
+            if let index, selectionIndexPaths.count <= 1,
+               event.modifierFlags.intersection([.shift,.command,.option]).isEmpty,
+               let preview = (item(at: IndexPath(item: index,section: 0)) as? ThumbnailItem)?.preview,
+               let pan = owner?.configuration.pan, preview.trackViewport(event,pan: { pan(index,$0) }) { return }
             if event.modifierFlags.contains(.shift) {
                 if rangeAnchor == nil { rangeAnchor = focusIndex ?? selectionIndexPaths.map(\.item).min() }
             } else { rangeAnchor = index; rangeBase = nil }
             focusIndex = index
             window?.makeFirstResponder(self)
+            if index == nil {
+                let overlay = NSView(frame: .zero)
+                overlay.wantsLayer = true
+                overlay.layer?.borderWidth = 1
+                addSubview(overlay)
+                if event.modifierFlags.intersection([.command,.shift]).isEmpty { selectionIndexPaths = [] }
+                selectionBox = (convert(event.locationInWindow,from: nil),selectionIndexPaths,overlay)
+                return
+            }
             super.mouseDown(with: event)
             owner?.scheduleSelection()
         }
@@ -289,7 +355,7 @@ import SwiftUI
                 selectionIndexPaths = [IndexPath(item: destination, section: 0)]
             }
             focusIndex = destination
-            scrollToItems(at: [IndexPath(item: destination, section: 0)], scrollPosition: .nearestHorizontalEdge)
+            scrollToItems(at: [IndexPath(item: destination, section: 0)], scrollPosition: .nearestVerticalEdge)
             owner.scheduleSelection()
         }
         func canPerformThumbnailCommand(_ action: String) -> Bool {
@@ -315,6 +381,10 @@ import SwiftUI
                 if !selectionIndexPaths.contains(IndexPath(item: index, section: 0)) { selectionIndexPaths = [IndexPath(item: index, section: 0)] }
                 owner.scheduleSelection()
             }
+            return commandMenu(russian: owner.configuration.russian)
+        }
+
+        func commandMenu(russian: Bool) -> NSMenu {
             let menu = NSMenu()
             let entries = [
                 ("selectAll", "Выделить все", "Select all"), ("selectNone", "Снять выделение", "Clear selection"),
@@ -325,9 +395,19 @@ import SwiftUI
                 ("exportImages", "Экспорт изображений…", "Export images…"), ("print", "Печать выбранных…", "Print selected…"), ("", "", ""),
                 ("insert", "Вставить из файла…", "Insert from file…"), ("replace", "Заменить страницы…", "Replace pages…"),
                 ("blankBefore", "Пустая перед", "Blank before"), ("blankAfter", "Пустая после", "Blank after")]
+            let symbols = [
+                "selectAll": "checkmark.rectangle.stack", "selectNone": "xmark.rectangle",
+                "cut": "scissors", "copy": "doc.on.doc", "paste": "doc.on.clipboard",
+                "delete": "trash", "duplicate": "plus.square.on.square",
+                "rotateLeft": "rotate.left", "rotateRight": "rotate.right", "crop": "crop",
+                "extract": "square.and.arrow.up", "new": "doc.badge.plus", "exportImages": "photo",
+                "print": "printer", "insert": "folder", "replace": "arrow.triangle.2.circlepath",
+                "blankBefore": "arrow.up.square", "blankAfter": "arrow.down.square"
+            ]
             for entry in entries {
                 if entry.0.isEmpty { menu.addItem(.separator()); continue }
-                let item = NSMenuItem(title: owner.configuration.russian ? entry.1 : entry.2, action: #selector(menuCommand(_:)), keyEquivalent: "")
+                let item = NSMenuItem(title: russian ? entry.1 : entry.2, action: #selector(menuCommand(_:)), keyEquivalent: "")
+                item.setPDFContextIcon(symbols[entry.0] ?? "doc")
                 item.target = self; item.representedObject = entry.0; menu.addItem(item)
             }
             return menu
@@ -341,8 +421,54 @@ import SwiftUI
         }
     }
 
+    @MainActor final class PagePreview: NSImageView {
+        private let outline = CALayer()
+        var viewport: CGRect? { didSet { if oldValue != viewport { needsLayout = true } } }
+        private var pageRect: CGRect {
+            guard let size = image?.size,size.width > 0,size.height > 0 else { return .zero }
+            let scale = min(bounds.width/size.width,bounds.height/size.height)
+            let w = size.width*scale,h = size.height*scale
+            return CGRect(x: bounds.midX-w/2,y: bounds.midY-h/2,width: w,height: h)
+        }
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            outline.isHidden = viewport == nil
+            guard let v = viewport else { return }
+            if outline.superlayer == nil {
+                outline.borderColor = NSColor.systemOrange.cgColor
+                outline.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.08).cgColor
+                outline.borderWidth = 2
+                layer?.addSublayer(outline)
+            }
+            let r = pageRect
+            outline.frame = CGRect(x: r.minX+v.minX*r.width,y: r.minY+(isFlipped ? v.minY : 1-v.maxY)*r.height,
+                                   width: v.width*r.width,height: v.height*r.height)
+        }
+        func trackViewport(_ event: NSEvent,pan: (CGPoint)->Void) -> Bool {
+            let r = pageRect
+            guard let v = viewport, v.width < 0.999 || v.height < 0.999,
+                  !r.isEmpty,let window,outline.frame.contains(convert(event.locationInWindow,from: nil)) else { return false }
+            var moved = false
+            while let next = window.nextEvent(matching: [.leftMouseDragged,.leftMouseUp],until: .distantFuture,inMode: .eventTracking,dequeue: false) {
+                if next.type == .leftMouseUp && !moved { return false }
+                _ = window.nextEvent(matching: [.leftMouseDragged,.leftMouseUp])
+                if next.type == .leftMouseUp { break }
+                let dx = next.locationInWindow.x-event.locationInWindow.x
+                let dy = event.locationInWindow.y-next.locationInWindow.y
+                guard moved || hypot(dx,dy) > 2 else { continue }
+                moved = true
+                pan(CGPoint(x: max(v.width/2,min(1-v.width/2,v.midX+dx/r.width)),
+                            y: max(v.height/2,min(1-v.height/2,v.midY+dy/r.height))))
+            }
+            return moved
+        }
+    }
+
     @MainActor final class ThumbnailItem: NSCollectionViewItem {
-        let preview = NSImageView()
+        let preview = PagePreview()
         let caption = NSTextField(labelWithString: "")
         var isCurrent = false
         override var isSelected: Bool { didSet { updateAppearance() } }

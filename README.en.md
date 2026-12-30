@@ -10,6 +10,10 @@
 
 A native macOS PDF workspace built with SwiftUI, AppKit, and Apple PDFKit. Its ribbon ergonomics, dockable panels, and drafting-oriented workflows take inspiration from PDF-XChange Editor, with a bilingual Russian and English interface. Ribbon tab widths remain fixed when the active tab changes.
 
+## Version 2.0 (30)
+
+Find and replace in PDFs, directional selection, property tables, thumbnail navigation and a redesigned update window. [GitHub Release 2.0](https://github.com/Davud77/bp-pdf-editor/releases/tag/v2.0)
+
 ## Version 1.9.1 (14)
 
 Fixes the PDFKit background form-detection crash. Adds local rotating event/stderr
@@ -156,7 +160,7 @@ This builds Release for arm64, signs a staging copy, creates a writable HFS+ ima
 
 GitHub Actions also runs the native checks and this packaging pipeline after a push to main. The resulting DMG and checksum are available as the workflow artifact.
 
-The default command also stages source changes, commits with `feat: add dynamic rulers, dockable panels, and editing tools`, and pushes `main` to `https://github.com/Davud77/BotPlus-PDF-Editor.git`. Git credentials and the remote repository must already be available. Release binaries are ignored by Git.
+The default command also stages source changes, commits with `feat: add dynamic rulers, dockable panels, and editing tools`, and pushes `main` to `https://github.com/Davud77/bp-pdf-editor.git`. Git credentials and the remote repository must already be available. Release binaries are ignored by Git.
 
 An ad-hoc signature is the default for local use. Set `BOTPLUS_SIGNING_IDENTITY` to an installed Developer ID Application certificate name for distribution signing. Set `BOTPLUS_NOTARY_PROFILE` to an existing notarytool Keychain profile to submit the DMG and staple its notarization ticket. These credentials are read from the environment, never stored in the repository. Set `BOTPLUS_DERIVED_DATA` to choose another Xcode build directory.
 
@@ -186,7 +190,7 @@ To push after configuring Git credentials, run:
 ./deploy_to_github.sh --push
 ```
 
-The script sets `origin` to `https://github.com/Davud77/BotPlus-PDF-Editor.git` and pushes the `main` branch only when `--push` is provided. Remote creation requires the explicit `--create-remote` option and an authenticated `gh` CLI; GitHub prompts for repository visibility.
+The script sets `origin` to `https://github.com/Davud77/bp-pdf-editor.git` and pushes the `main` branch only when `--push` is provided. Remote creation requires the explicit `--create-remote` option and an authenticated `gh` CLI; GitHub prompts for repository visibility.
 
 ## License
 

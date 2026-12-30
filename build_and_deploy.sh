@@ -11,7 +11,7 @@ for argument in "$@"; do
 Usage: ./build_and_deploy.sh [--package-only]
 
 Builds the universal arm64/x86_64 Release app and writes dist/<version>/BotPlus-PDF-Editor.dmg.
-By default, commits source changes and pushes main to Davud77/BotPlus-PDF-Editor.
+By default, commits source changes and pushes main to Davud77/bp-pdf-editor.
 --package-only builds and packages without changing Git or contacting GitHub.
 
 Optional environment variables:
@@ -33,7 +33,7 @@ RELEASE_VERSION="$(sed -nE 's/.*MARKETING_VERSION = ([^;]+);.*/\1/p' "$PROJECT_R
 [[ "$RELEASE_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { printf 'Invalid release version.\n' >&2; exit 1; }
 DIST_DIRECTORY="$PROJECT_ROOT/dist/$RELEASE_VERSION"
 DMG_PATH="$DIST_DIRECTORY/BotPlus-PDF-Editor.dmg"
-REPOSITORY_URL="https://github.com/Davud77/BotPlus-PDF-Editor.git"
+REPOSITORY_URL="https://github.com/Davud77/bp-pdf-editor.git"
 COMMIT_MESSAGE="feat: add dynamic rulers, dockable panels, and editing tools"
 TEMP_DIRECTORY="$(mktemp -d "${TMPDIR:-/tmp}/botplus-release.XXXXXX")"
 MOUNT_POINT="$TEMP_DIRECTORY/volume"
@@ -76,7 +76,7 @@ APP_BUNDLE="$DERIVED_DATA/Build/Products/Release/BotPlusPDFEditor.app"
 [[ -d "$APP_BUNDLE" ]] || { printf 'Release app bundle was not produced.\n' >&2; exit 1; }
 # Sign a staging copy so packaging does not mutate Xcode's products.
 STAGED_APP="$TEMP_DIRECTORY/BotPlus PDF Editor.app"
-ditto "$APP_BUNDLE" "$STAGED_APP"
+ditto --norsrc --noextattr "$APP_BUNDLE" "$STAGED_APP"
 ENTITLEMENTS="$PROJECT_ROOT/BotPlusPDFEditor/BotPlusPDFEditor.entitlements"
 for library in "$STAGED_APP/Contents/Frameworks/"*.dylib; do
   [[ -f "$library" ]] || continue
@@ -142,7 +142,7 @@ if git rev-parse --verify HEAD >/dev/null 2>&1; then git branch -M main; else gi
 if git remote get-url origin >/dev/null 2>&1; then
   CURRENT_ORIGIN="$(git remote get-url origin)"
   case "${CURRENT_ORIGIN%/}" in
-    "$REPOSITORY_URL"|"${REPOSITORY_URL%.git}"|git@github.com:Davud77/BotPlus-PDF-Editor.git|ssh://git@github.com/Davud77/BotPlus-PDF-Editor.git) ;;
+    "$REPOSITORY_URL"|"${REPOSITORY_URL%.git}"|git@github.com:Davud77/bp-pdf-editor.git|ssh://git@github.com/Davud77/bp-pdf-editor.git) ;;
     *) printf 'Origin points to a different repository. Expected %s\n' "$REPOSITORY_URL" >&2; exit 1 ;;
   esac
 else

@@ -29,6 +29,45 @@ struct NativeChecks {
 
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
+        #if LOCAL_PDF_CHECKS
+        if CommandLine.arguments.contains("--private-copy") {
+            do { try checkLocalPDF(root: root) } catch { exit(1) }
+            return
+        }
+        #endif
+        if let path = ProcessInfo.processInfo.environment["BOTPLUS_BENCHMARK_PDF"] {
+            try benchmarkEditor(URL(fileURLWithPath: path),root: root)
+            return
+        }
+        if let path = ProcessInfo.processInfo.environment["BOTPLUS_MASK_PDF"] {
+            try checkDrawingMask(URL(fileURLWithPath: path))
+        }
+        if let file = ProcessInfo.processInfo.environment["BOTPLUS_GROUP_PDF"] {
+            let bytes = try Data(contentsOf: URL(fileURLWithPath: file))
+            let blocks = try PDFSourceSession.blocks(data: bytes,pageIndex: 17)
+            let pair = blocks.filter { $0.snapshot.text.contains("7,300") || $0.snapshot.text.contains("3. Этаж") }
+            let ids = Set(pair.flatMap(\.objectIndices))
+            FileHandle.standardError.write(Data("CAD matching fields \(pair.count), objects \(ids.count), nested blocks \(blocks.filter { $0.objectIndices.isEmpty }.count)\n".utf8))
+            precondition(pair.count >= 2 && !ids.isEmpty,"No text fields on CAD page 18")
+            do {
+                let session = try PDFContentSession(data: bytes,pageIndex: 17)
+                let clip = try session.clipboard(indices: ids)
+                let copy = try PDFContentSession(data: clip.pdf,pageIndex: 0)
+                precondition(copy.objects.allSatisfy { $0.kind == "text" } && !copy.objects.isEmpty)
+                let originals = Dictionary(uniqueKeysWithValues: ids.map { ($0,session.info($0)!.bounds) })
+                let changed = try session.editGroup(ids,translation: CGPoint(x: 12,y: 3))
+                precondition(PDFDocument(data: changed)?.pageCount == 23)
+                let moved = try PDFContentSession(data: changed,pageIndex: 17)
+                for id in ids {
+                    let before = originals[id]!
+                    let after = moved.info(id)!.bounds
+                    precondition(abs(after.minX-before.minX-12)<0.1 && abs(after.minY-before.minY-3)<0.1)
+                }
+                print("PASS: CAD group copy and translation")
+            }
+        }
+        try EditorMatrix().run()
+        try checkExportFormats()
         try checkWorkspaceCompletion(root: root)
         try checkBookmarkActions(root: root)
         try checkTOCAndMerge(root: root)
@@ -111,8 +150,185 @@ struct NativeChecks {
         let initial = root.appendingPathComponent("native-checks.pdf")
         expect(document.write(to: initial), "initial PDF writes")
         let manager = DocumentManager(recent: RecentPDFStore(defaults: UserDefaults(suiteName: "BotPlusNativeChecks")!))
+        do {
+            let tabs = DocumentManager(recent: RecentPDFStore(defaults: UserDefaults(suiteName: "BotPlusNativeChecks")!))
+            let original = PDFDocument()
+            for width in [300, 400, 500] {
+                let sheet = PDFPage()
+                sheet.setBounds(CGRect(x: 0, y: 0, width: CGFloat(width), height: 600), for: .mediaBox)
+                original.insert(sheet, at: original.pageCount)
+            }
+            let source = PDFDocumentItem(url: root.appendingPathComponent("source.pdf"), document: original)
+            let target = PDFDocumentItem(url: initial, document: PDFDocument(url: initial)!)
+            tabs.insertDocument(target)
+            tabs.insertDocument(source)
+            tabs.transferPages([0,1,2], to: target, move: true)
+            expect(source.pageCount == 3 && target.pageCount == 2, "Move must leave one page")
+            let panel = NSWindow(contentRect: CGRect(x: 0,y: 0,width: 700,height: 480),styleMask: [.titled],backing: .buffered,defer: false)
+            panel.isReleasedWhenClosed = false
+            defer { panel.close() }
+            let thumbs = PDFThumbnailGrid(documentID: source.id, revision: source.store.revision, pageCount: 3,
+                currentPage: 0, selected: [0,2], columns: 3, interactive: false, logicalLabels: false, russian: true,
+                aspect: { _ in 1 }, label: { String($0) }, image: { _,_ in NSImage(size: CGSize(width: 50,height: 50)) },
+                canCommand: { tabs.canThumbnailCommand($0) },command: { _,_ in },selectionChanged: { _,_ in },
+                focus: { _ in },acceptDrop: { _,_ in false })
+            let hosting = NSHostingView(rootView: VStack { DocumentTabs(manager: tabs); thumbs })
+            panel.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap { descendants($0) } }
+            let views = descendants(hosting)
+            let receiver = views.compactMap { $0 as? PageTabDrop.Receiver }.first { $0.target === target }!
+            let grid = views.compactMap { $0 as? PDFThumbnailGrid.GridView }.first!
+            let writer = grid.owner!.collectionView(grid,pasteboardWriterForItemAt: IndexPath(item: 2,section: 0)) as! NSPasteboardItem
+            let payload = writer.string(forType: PDFThumbnailGrid.dragType)!
+            expect(payload.contains("|0,2|"),"grid exports complete selection")
+            PDFThumbnailGrid.draggingPages = true
+            let hit = hosting.hitTest(receiver.convert(CGPoint(x: 80,y: 16),to: hosting.superview))
+            expect(hit === receiver,"drag reaches the tab through SwiftUI overlays")
+            PDFThumbnailGrid.draggingPages = false
+            expect(receiver.beginHover(payload),"enter before cancel")
+            receiver.cancelHover()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+            expect(tabs.selected === source,"leaving tab cancels hover")
+            expect(receiver.beginHover(payload),"drag enters tab")
+            RunLoop.current.run(until: Date().addingTimeInterval(0.55))
+            expect(tabs.selected === target,"holding switches tab")
+            tabs.dropOnTab(payload,target: target) { _ in .alertSecondButtonReturn }
+            expect(tabs.dragSource(payload,target: target) == nil,"reject stale payload")
+            expect(tabs.selected === target && source.pageCount == 1 && target.pageCount == 4, "Move noncontiguous pages to tab")
+            expect(target.document.page(at: 2)?.bounds(for: .mediaBox).width == 300 && target.document.page(at: 3)?.bounds(for: .mediaBox).width == 500, "Transfer preserves order")
+            tabs.undoDocument(redo: false)
+            tabs.select(source.id)
+            tabs.undoDocument(redo: false)
+            expect(source.pageCount == 3 && target.pageCount == 2, "Undo transfer in both tabs")
+            tabs.transferPages([0,2], to: target, move: false)
+            expect(source.pageCount == 3 && target.pageCount == 4, "Copy keeps original pages")
+            let other = root.appendingPathComponent("other",isDirectory: true)
+            try FileManager.default.createDirectory(at: other,withIntermediateDirectories: true)
+            let duplicate = other.appendingPathComponent(initial.lastPathComponent)
+            try FileManager.default.copyItem(at: initial,to: duplicate)
+            tabs.open(initial); let a = tabs.selected!
+            tabs.open(duplicate); let b = tabs.selected!
+            tabs.open(initial); expect(a !== b && tabs.selected === a,"path identity")
+            try target.document.dataRepresentation()!.write(to: duplicate,options: .atomic)
+            tabs.open(duplicate); expect(tabs.selected === b && b.pageCount == 4,"external clean reload")
+            b.store.revision += 1
+            try Data(contentsOf: initial).write(to: duplicate,options: .atomic)
+            do { try tabs.saveForClosing(b,to: duplicate); fatalError("overwrite") } catch {}
+            expect(PDFDocument(url: duplicate)?.pageCount == 2,"protect external replacement")
+            let viewer = PDFViewerView(frame: CGRect(x: 0,y: 0,width: 500,height: 400))
+            let c = PDFViewer.Coordinator(manager: tabs)
+            c.attach(viewer); c.update(viewer)
+            let sheet = b.document.page(at: 0)!
+            let count = sheet.annotations.count
+            for tool: PDFTool in [.line,.arrow] {
+                viewer.checkDraw(page: sheet,start: CGPoint(x: 24,y: 24),end: CGPoint(x: 140,y: 100),tool: tool)
+                viewer.onAnnotationChanged?()
+            }
+            tabs.undoDocument(redo: false)
+            expect(sheet.annotations.count == count+1,"undo arrow")
+            tabs.undoDocument(redo: false)
+            expect(sheet.annotations.count == count,"undo line")
+            tabs.undoDocument(redo: true); c.update(viewer)
+            expect(b.document.page(at: 0)!.annotations.count == count+1,"redo line")
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            c.copySnapshot(page: b.document.page(at: 0)!,region: CGRect(x: 20,y: 20,width: 140,height: 140),board: board)
+            let deadline = Date().addingTimeInterval(5)
+            while tabs.operationTask != nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+            expect(board.data(forType: .png) != nil && tabs.canPerform(.paste),"snapshot enables paste")
+            let prior = b.document
+            c.checkPaste(view: viewer,board: board)
+            expect(b.document !== prior && tabs.selectedContent != nil,"paste screenshot into PDF")
+            print("PASS: tab transfer, source protection, copy, order and undo")
+        }
+        do {
+            let editor = EditorWindow(contentRect: CGRect(x: 0, y: 0, width: 1100, height: 720),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            editor.titleVisibility = .hidden
+            editor.titlebarAppearsTransparent = true
+            editor.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: QuickBar(manager: manager).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).ignoresSafeArea())
+            editor.contentView = host
+            let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+            let originalSizes = kinds.map { editor.standardWindowButton($0)!.frame.size }
+            for width in [1100, 1380] {
+                editor.setContentSize(NSSize(width: width, height: 720))
+                host.layoutSubtreeIfNeeded()
+                editor.displayIfNeeded()
+                guard let region = editor.titleRegion else { fatalError("Missing window drag region") }
+                let rect = region.convert(region.bounds, to: nil)
+                expect(rect.contains(CGPoint(x: width / 2, y: 700)) && rect.minX > 300 && rect.maxX < CGFloat(width) - 180, "Title hit area excludes toolbar buttons and search")
+                for (index, kind) in kinds.enumerated() {
+                    let control = editor.standardWindowButton(kind)!
+                    let frame = control.convert(control.bounds, to: nil)
+                    expect(abs(frame.midY - rect.midY) < 1 && control.frame.size == originalSizes[index], "Native window control centered at system size: \(frame), title \(rect)")
+                }
+            }
+            if let screen = NSScreen.main {
+                let area = screen.visibleFrame
+                editor.setFrame(area.insetBy(dx: 30, dy: 30), display: true)
+                let initialFrame = editor.frame
+                for expected in [area, initialFrame] {
+                    host.layoutSubtreeIfNeeded()
+                    let region = editor.titleRegion!
+                    let rect = region.convert(region.bounds, to: nil)
+                    let event = NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x: rect.midX, y: rect.midY),
+                        modifierFlags: [], timestamp: 0, windowNumber: editor.windowNumber, context: nil,
+                        eventNumber: 1, clickCount: 2, pressure: 1)!
+                    editor.sendEvent(event)
+                    expect(editor.frame == expected && !editor.styleMask.contains(.fullScreen), "Double click fills available screen and restores frame")
+                }
+            }
+            editor.close()
+            print("PASS: native window buttons, title hit area, fill and restore")
+        }
+        do {
+            let keys = ["gridVisible","rulersVisible","rulerUnit","snapshotDPI","snapshotTransparent"].map { "BotPlus." + $0 }
+            let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+            defer { for (key,value) in zip(keys,saved) { UserDefaults.standard.set(value,forKey: key) } }
+            let first = DocumentManager()
+            first.gridVisible = true
+            first.rulersVisible = true
+            first.rulerUnit = .inches
+            first.snapshotDPI = 200
+            first.snapshotTransparent = true
+            let reopened = DocumentManager()
+            expect(reopened.gridVisible && reopened.rulersVisible && reopened.rulerUnit == .inches && reopened.snapshotDPI == 200 && reopened.snapshotTransparent, "Restore display and snapshot preferences")
+            print("PASS: restore grid, rulers, units and snapshot settings")
+        }
         manager.open(initial)
         let item = manager.selected!
+        do {
+            let language = manager.language
+            defer { manager.language = language }
+            let home = RibbonView.groups(for: .home)
+            expect(home.first { $0.id == "objects" }?.commands.map(\.id) == ["editText","editContent","addText","addImage","deleteObject"],"Home object order")
+            expect(RibbonView.groups(for: .help).first?.commands.map(\.id) == ["customize","theme","language"],"Settings menu order")
+            let suite = UUID().uuidString
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let pins = QuickAccess(defaults: defaults)
+            for id in ["open","theme","language","copyObject","snapshot","unknown"] { pins.toggle(id) }
+            expect(QuickAccess(defaults: defaults).commands.map(\.id) == ["theme","language","copyObject","snapshot"],"Saved quick access")
+            pins.toggle("copyObject")
+            expect(QuickAccess(defaults: defaults).ids == ["theme","language","snapshot"],"Remove quick access")
+            let groups = home.filter { ["tools","view"].contains($0.id) } + RibbonView.groups(for: .view).filter { $0.id == "zoom" }
+            expect(groups.first?.commands.suffix(4).map(\.id) == ["snapshot","pasteObject","cutObject","copyObject"],"Clipboard below snapshot")
+            expect(groups.count == 3, "Home and View compact groups")
+            for locale in AppLanguage.allCases {
+                manager.language = locale
+                for group in groups {
+                    for command in group.commands {
+                        expect(manager.text(command.explanation) != manager.text(command.title), "Descriptive ribbon tooltip for " + command.id)
+                    }
+                    let host = NSHostingView(rootView: RibbonGroupView(group: group, manager: manager))
+                    let size = host.fittingSize
+                    expect(size.height == 88 && size.width > 90 && size.width < (group.id == "view" ? 140 : (group.id == "zoom" ? 230 : 250)), "Compact ribbon layout: \(group.id) \(size)")
+                }
+            }
+            print("PASS: compact Home ribbon size and bilingual tooltips")
+        }
         let pdf = PDFViewerView(frame: CGRect(x: 0, y: 0, width: 500, height: 500))
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 500, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -124,6 +340,39 @@ struct NativeChecks {
         pdf.layoutDocumentView(); pdf.layoutSubtreeIfNeeded()
         let activePage = item.document.page(at: 0)!
         pdf.go(to: activePage)
+        do {
+            let point = CGPoint(x: 120, y: 120)
+            func checkIcons(_ menu: NSMenu) {
+                for entry in menu.items where !entry.isSeparatorItem {
+                    expect(entry.image != nil, "Menu icon missing: " + entry.title)
+                    #if compiler(>=6.4)
+                    if #available(macOS 27.0, *) {
+                        expect(entry.preferredImageVisibility == .visible, "Menu icon hidden: " + entry.title)
+                    }
+                    #endif
+                    if let submenu = entry.submenu { checkIcons(submenu) }
+                }
+            }
+            let blank = pdf.makePageMenu!(activePage, point)!
+            checkIcons(blank)
+            let grid = PDFThumbnailGrid.GridView(frame: .zero)
+            checkIcons(grid.commandMenu(russian: true))
+            checkIcons(grid.commandMenu(russian: false))
+            print("PASS: PDF and thumbnail context menu icons including submenus")
+            expect(blank.items.first { $0.keyEquivalent == "c" }?.isEnabled == false, "Copy disabled on empty page")
+            let note = PDFAnnotation(bounds: CGRect(x: 110, y: 110, width: 24, height: 24), forType: .text, withProperties: nil)
+            activePage.addAnnotation(note)
+            let menu = pdf.makePageMenu!(activePage, point)!
+            expect(pdf.selectedAnnotation === note && menu.items.first { $0.keyEquivalent == "c" }?.isEnabled == true, "Context menu selects clicked annotation")
+            let hand = menu.items.firstIndex { ["Hand", "Рука"].contains($0.title) }!
+            let previous = manager.tool
+            menu.performActionForItem(at: hand)
+            expect(manager.tool == .hand, "Context menu activates Hand")
+            manager.tool = previous
+            _ = pdf.makePageMenu!(activePage, CGPoint(x: 200, y: 200))
+            expect(pdf.selectedAnnotation == nil, "Blank context click clears old annotation")
+            activePage.removeAnnotation(note)
+        }
 
         for rotation in [0, 90, 180, 270] {
             activePage.rotation = rotation
@@ -180,6 +429,15 @@ struct NativeChecks {
         let wheelCG = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -40, wheel2: 0, wheel3: 0)!
         wheelCG.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         let wheel = NSEvent(cgEvent: wheelCG)!
+        do {
+            let defaults = UserDefaults.standard
+            let old = defaults.object(forKey: "invertWheelZoom")
+            defer { defaults.set(old, forKey: "invertWheelZoom") }
+            defaults.set(false, forKey: "invertWheelZoom")
+            let normal = wheelZoomDelta(wheel)
+            defaults.set(true, forKey: "invertWheelZoom")
+            expect(normal != 0 && wheelZoomDelta(wheel) == -normal, "Invert only wheel zoom")
+        }
         pdf.scrollWheel(with: wheel)
         expect(clip.bounds.origin != scrollBefore, "two-finger scrolling changes the internal clip origin")
         let downwardDelta = clip.bounds.minY - scrollBefore.y
@@ -295,6 +553,29 @@ struct NativeChecks {
         manager.saveDocument()
         expect(PDFDocument(url: initial)!.pageCount == 3, "page edits survive reopening")
 
+        do {
+            let dock = PanelWorkspaceModel()
+            let area = CGRect(x: 150, y: 80, width: 1100, height: 700)
+            for (edge, point) in [(PanelDock.left, CGPoint(x: 160, y: 420)), (.right, CGPoint(x: 1240, y: 420)), (.top, CGPoint(x: 700, y: 770)), (.bottom, CGPoint(x: 700, y: 85))] {
+                expect(PanelWorkspaceModel.edge(at: point, in: area) == edge, "Dock preview matches screen edge")
+                dock.setDock(edge, for: .bookmarks)
+                dock.setDock(edge, for: .comments)
+                expect(dock.activePanel(on: edge) == .comments && dock.panels(on: edge).contains(.bookmarks), "Tabs share edge")
+                dock.select(.bookmarks)
+                expect(dock.activePanel(on: edge) == .bookmarks, "Tab changes active panel")
+            }
+            expect(PanelWorkspaceModel.edge(at: CGPoint(x: 700, y: 420), in: area) == nil, "Center floats")
+            dock.setDock(.floating, for: .bookmarks)
+            dock.setDock(.floating, for: .comments)
+            expect(dock.activePanel(on: .floating) == .comments, "Floating tab group")
+            dock.dragging = .comments
+            dock.preview = .top
+            dock.finishDrag(group: true)
+            expect(dock.activePanel(on: .top) == .comments && dock.panels(on: .floating).isEmpty, "Dock floating group")
+            dock.setVisible(false, for: .comments)
+            expect(dock.activePanel(on: .top) != nil && dock.preview == nil, "Close tab and reset guides")
+            print("PASS: four docking edges, previews, floating tabs, group docking and close")
+        }
         let panels = PanelWorkspaceModel()
         panels.setDock(.left, for: .bookmarks); panels.select(.bookmarks)
         expect(panels.activePanel(on: .left) == .bookmarks, "tab selects drawer")
@@ -680,6 +961,18 @@ private func checkAnnotationBatchSelection(root: URL) throws {
     expect(view.selectedAnnotations.count == 2,"toggle removes complete linked unit")
     view.selectAnnotations([line,elsewhere])
     expect(view.selectedAnnotations.count == 1 && view.selectedAnnotations[0] === line,"selection cannot span PDF pages")
+    let partial = square.bounds.insetBy(dx: square.bounds.width/4,dy: square.bounds.height/4)
+    let top = view.convert(CGPoint(x: 110,y: 200),to: page)
+    let bottom = view.convert(CGPoint(x: 180,y: 80),to: page)
+    view.annotationMarquee = (page,top,bottom,false)
+    expect(view.crossingSelection == view.isFlipped,"downward selection uses containment")
+    view.selectAnnotations(in: partial,page: page,crossing: false)
+    expect(!view.selectedAnnotations.contains { $0 === square },"window selection excludes partial objects")
+    view.annotationMarquee = (page,bottom,top,false)
+    expect(view.crossingSelection != view.isFlipped,"upward selection includes intersections")
+    view.selectAnnotations(in: partial,page: page,crossing: true)
+    expect(view.selectedAnnotations.contains { $0 === square },"crossing selects partial objects")
+    view.annotationMarquee = nil
     view.selectAnnotations(in: CGRect(x: 70,y: 70,width: 250,height: 110),page: page)
     if view.selectedAnnotations.count != 2 { FileHandle.standardError.write(Data(("Rectangle selected: "+view.selectedAnnotations.map { ($0.contents ?? $0.type ?? "?")+" "+String(describing: $0.bounds) }.joined(separator: "; ")+"\n").utf8)) }
     expect(view.selectedAnnotations.count == 2 && !view.selectedAnnotations.contains { $0 === widget || $0 === hidden },"selection rectangle excludes hidden annotations and widgets")
@@ -2089,13 +2382,30 @@ private func runInlineTextChecks() throws {
     window.isReleasedWhenClosed = false; window.contentView = pdf
     pdf.document = document; pdf.scaleFactor = 1; pdf.go(to: page); pdf.layoutDocumentView()
     let model = PDFTextPropertiesModel()
-    let inline = PDFInlineTextEditor(snapshot: session.snapshot,page: page,pdfView: pdf,model: model)
+    let inline = PDFInlineTextEditor(snapshot: session.snapshot,page: page,pdfView: pdf,model: model,previewPage: PDFDocument(data: suppressed)?.page(at: 0))
     expect(inline.isAttached && model.active,"editor and inspector are active directly on the PDF page")
     expect(pdf.clipsToBounds && inline.editor.clipsToBounds,"PDF editor clips page, text, and overlays to the viewport")
     expect(!inline.editor.drawsBackground,"in-place editor has no white field background")
     expect(inline.quad().count == 4,"selected frame has a real quadrilateral")
     let beta = (inline.editor.string as NSString).range(of: "Beta")
     inline.editor.setSelectedRange(beta)
+    let mask = pdf.subviews.compactMap { $0 as? PDFInlineTextEditor.OriginalTextMask }.first!
+    for scale: CGFloat in [1.45, 0.6, 1.72, 2, 3.74, 1] {
+        pdf.scaleFactor = scale
+        pdf.go(to: page)
+        pdf.layoutDocumentView()
+        inline.updateViewport()
+        if !mask.isHidden {
+            let t = mask.pageTransform()!
+            let point = CGPoint(x: mask.rect.midX,y: mask.rect.midY)
+            let mapped = pdf.convert(point.applying(t),from: mask)
+            let actual = pdf.convert(point,from: page)
+            expect(hypot(mapped.x-actual.x,mapped.y-actual.y)<0.1,"preview aligned after zoom")
+        }
+        expect(inline.editor.selectedRange() == beta, "Zoom preserves text selection")
+        expect(mask.isHidden || mask.frame.height < pdf.bounds.height / 2, "Text preview limited to edited block")
+    }
+    expect(!mask.isHidden && !mask.frame.isEmpty, "Text preview appears on edited line")
     inline.apply(.size(24)); inline.apply(.color(.red)); inline.apply(.bold(true))
     let before = inline.attributedText.attributes(at: 0,effectiveRange: nil)
     let selected = inline.attributedText.attributes(at: beta.location,effectiveRange: nil)
@@ -2122,6 +2432,10 @@ private func runInlineTextChecks() throws {
     inline.beginDrag(.width(1),at: first); inline.drag(to: inline.geometry.point(x: inline.width+40,y: 0)); inline.endDrag()
     expect(abs(inline.width-widthBefore-40) < 0.001,"side handle stretches the field without changing font size")
     expect((inline.attributedText.attribute(.font,at: 0,effectiveRange: nil) as! NSFont).pointSize == 14,"field stretching preserves font size")
+    let beforeCorner = inline.width
+    inline.beginDrag(.corner(2),at: first)
+    inline.drag(to: inline.geometry.point(x: widthBefore+35,y: -8)); inline.endDrag()
+    expect(abs(inline.width-beforeCorner-35)<0.01 && (inline.attributedText.attribute(.font,at: 0,effectiveRange: nil) as! NSFont).pointSize == 14,"independent corner resize")
     let edited = try session.applying(text: inline.attributedText.string,fontSize: 14,color: .black,width: inline.width,richText: inline.attributedText,geometry: inline.geometry)
     let reload = try PDFSourceSession.editing(data: edited,pageIndex: 0,point: session.resultingPoint!)
     expect(reload.snapshot.text == "Alpha Beta Gamma","inline edits preserve complete searchable text")
@@ -2196,14 +2510,13 @@ private func runRibbonFeatureChecks(root: URL) throws {
     let tocError = toc.apply(tocResult)
     expect(tocError == nil,"TOC preview applies through the current editor workflow: "+(tocError ?? ""))
     expect(item.pageCount == 3 && (item.document.page(at: 0)?.string ?? "").contains("СОДЕРЖАНИЕ"),"TOC creates a searchable PDF page")
-    expect(ThumbnailGestureView.zoom(0.5,delta: 0.2) > 0.5,"pinch-out increases thumbnail size")
-    expect(ThumbnailGestureView.zoom(0.5,delta: -0.2) < 0.5,"pinch-in decreases thumbnail size")
-    expect(ThumbnailGestureView.zoom(0.99,delta: 2) == 1 && ThumbnailGestureView.zoom(0.01,delta: -2) == 0,"thumbnail gesture range is clamped")
     let gesture = ThumbnailGestureView(frame: .zero); gesture.manager = manager
-    manager.thumbnailZoom = 0.5
+    let savedColumns = UserDefaults.standard.object(forKey: "BotPlus.thumbnailColumns")
+    defer { UserDefaults.standard.set(savedColumns,forKey: "BotPlus.thumbnailColumns") }
+    manager.thumbnailColumns = 3
     gesture.adjust(0.1); gesture.adjust(0.1)
     gesture.flush()
-    expect(abs(manager.thumbnailZoom-0.65) < 0.00001,"thumbnail gesture deltas coalesce without a focused thumbnail")
+    expect(manager.thumbnailColumns == 2 && DocumentManager().thumbnailColumns == 2,"thumbnail gesture deltas coalesce without a focused thumbnail")
     let cache = PDFThumbnailCache(),key = UUID()
     let one = cache.image(page: page,documentID: key,index: 0,revision: 1,width: 100,ratio: 792/612)
     let two = cache.image(page: page,documentID: key,index: 0,revision: 1,width: 101,ratio: 792/612)
@@ -2254,6 +2567,9 @@ private func checkRelease12(root: URL) throws {
     let reloaded = RecentPDFStore(defaults: defaults)
     expect(reloaded.files.map(\.path) == store.files.map(\.path),"recent list persists")
     let recentURL = try reloaded.resolve(reloaded.files[0]); expect(recentURL.lastPathComponent == "recent-5.pdf","recent path can be resolved")
+    expect(ReleaseUpdate.isNewer("v2.0",than: "1.24"),"major version update")
+    expect(ReleaseUpdate.assetURL(URL(string:"https://github.com/Davud77/bp-pdf-editor/releases/download/v2.0/BotPlus-PDF-Editor-update.zip")!,tag:"v2.0"),"canonical release archive")
+    expect(!ReleaseUpdate.assetURL(URL(string:"https://github.com/other/bp-pdf-editor/releases/download/v2.0/BotPlus-PDF-Editor-update.zip")!,tag:"v2.0"),"reject unrelated repository")
     expect(ReleaseUpdate.isNewer("v1.2.1",than: "1.2"),"patch update comparison")
     expect(!ReleaseUpdate.isNewer("v1.2",than: "1.2"),"same release isn't an update")
     expect(!ReleaseUpdate.isNewer("v1.1.2",than: "1.2"),"older release isn't an update")
@@ -2520,9 +2836,44 @@ private func checkContentEditor(root: URL) throws {
     let coordinator = PDFViewer.Coordinator(manager: manager); coordinator.attach(view); coordinator.update(view)
     view.layoutDocumentView(); view.layoutSubtreeIfNeeded()
     func mouse(_ type: NSEvent.EventType,_ point: CGPoint) -> NSEvent {
-        let position = view.convert(view.convert(point,from: item.document.page(at: 0)!),to: nil)
+        let position = view.convert(view.convert(point,from: view.document!.page(at: 0)!),to: nil)
         return NSEvent.mouseEvent(with: type,location: position,modifierFlags: [],timestamp: 0,windowNumber: window.windowNumber,context: nil,eventNumber: 0,clickCount: 1,pressure: 1)!
     }
+    func dragBox(_ start: CGPoint,_ end: CGPoint) {
+        view.mouseDown(with: mouse(.leftMouseDown,start))
+        view.mouseDragged(with: mouse(.leftMouseDragged,end))
+        view.mouseUp(with: mouse(.leftMouseUp,end))
+    }
+    let lower = CGPoint(x: 85,y: 80),upper = CGPoint(x: 340,y: 330)
+    dragBox(upper,lower)
+    expect(view.fieldGroup?.indices.count == 2 && manager.canPerform(.deleteSelection) && manager.canPerform(.copy),"box selects two paths")
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    coordinator.editFields(view,delta: nil,copy: true,board: board)
+    let payload = try JSONDecoder().decode(PDFContentSession.Clipboard.self,from: board.data(forType: ObjectClipboard.contentObject)!)
+    try expect(try PDFContentSession(data: payload.pdf,pageIndex: 0).objects.count == 2,"group clipboard contains only selected paths")
+    dragBox(CGPoint(x: 140,y: 130),CGPoint(x: 155,y: 150))
+    let movedGroup = try PDFContentSession(data: manager.serializedData(item),pageIndex: 0)
+    expect(movedGroup.select(at: CGPoint(x: 285,y: 270),tolerance: 1) != nil && abs(movedGroup.objects.first!.bounds.minX-selected.bounds.minX-15)<1,"move both as one")
+    manager.undoDocument(redo: false); coordinator.update(view)
+    dragBox(lower,upper)
+    coordinator.checkCommand(.deleteSelection,view: view)
+    try expect(try PDFContentSession(data: manager.serializedData(item),pageIndex: 0).objects.allSatisfy { $0.kind == "text" },"group delete preserves text")
+    manager.undoDocument(redo: false); coordinator.update(view)
+    let second = try PDFSourceSession.adding(data: data,pageIndex: 0,point: CGPoint(x: 220,y: 600),fontSize: 14,color: .black)
+    let pair = try second.applying(text: "Second",fontSize: 14,color: .black)
+    let pairItem = PDFDocumentItem(url: root.appendingPathComponent("two-text.pdf"),document: PDFDocument(data: pair)!)
+    manager.insertDocument(pairItem); manager.tool = .editText; coordinator.update(view)
+    view.layoutDocumentView(); view.layoutSubtreeIfNeeded()
+    let boxes = try PDFSourceSession.blocks(data: manager.serializedData(pairItem),pageIndex: 0)
+    let extent = boxes.reduce(CGRect.null) { $0.union($1.snapshot.bounds) }.insetBy(dx: -5,dy: -5)
+    dragBox(CGPoint(x: extent.minX,y: extent.maxY),CGPoint(x: extent.maxX,y: extent.minY))
+    expect(view.fieldGroup?.frames.count == 2 && view.sourceInline == nil,"drag selects two text fields without opening editor, extent \(extent), blocks \(boxes.count), selected \(manager.selectedFieldCount)")
+    coordinator.checkCommand(.deleteSelection,view: view)
+    let remaining = try PDFContentSession(data: manager.serializedData(pairItem),pageIndex: 0)
+    expect(remaining.objects.count == 2 && remaining.objects.allSatisfy { $0.kind == "path" },"text box delete preserves graphics")
+    manager.select(item.id); manager.tool = .editContent; coordinator.update(view)
+    print("PASS: group marquee, copy, move, delete, undo and text-only selection")
     view.mouseDown(with: mouse(.leftMouseDown,CGPoint(x: 140,y: 130)))
     expect(manager.contentProperties.active && manager.selectedContent?.kind == "path","click activates content inspector")
     view.mouseDragged(with: mouse(.leftMouseDragged,CGPoint(x: 160,y: 145)))
@@ -2696,7 +3047,11 @@ private func checkZoomSafety() throws {
 private func checkHoverRoutingAndSplitter() throws {
     func expect(_ value: @autoclosure () -> Bool, _ message: String) { if !value() { fatalError("HOVER CHECK FAILED: \(message)") } }
     let manager = DocumentManager(); manager.createBlankDocument()
-    expect(manager.thumbnailZoom == 1, "thumbnails initially fit the panel width")
+    let savedColumns = UserDefaults.standard.object(forKey: "BotPlus.thumbnailColumns")
+    defer { UserDefaults.standard.set(savedColumns,forKey: "BotPlus.thumbnailColumns") }
+    manager.thumbnailColumns = 1
+    manager.stepColumns(-1)
+    expect(manager.thumbnailColumns == 1, "single column limit")
     let window = NSWindow(contentRect: CGRect(x: 100, y: 100, width: 700, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     let root = NSView(frame: CGRect(x: 0, y: 0, width: 700, height: 500)); window.contentView = root
@@ -2711,9 +3066,9 @@ private func checkHoverRoutingAndSplitter() throws {
     expect(router.target(at: overPDF, frontWindow: front)?.0 === pdf, "pointer over PDF selects PDF despite thumbnail registration order")
     expect(router.zoom(0.2, at: overPDF, frontWindow: front), "PDF gesture is routed without clicking")
     pdf.checkFlushMagnify(); expect(abs(pdf.scaleFactor-exp(0.2)) < 0.001, "routed PDF gesture changes scale")
-    expect(manager.thumbnailZoom == 1, "PDF gesture leaves thumbnails alone")
+    expect(manager.thumbnailColumns == 1, "PDF gesture leaves thumbnails alone")
     expect(router.zoom(-0.2, at: overThumbs, frontWindow: front), "moving pointer routes next gesture to thumbnails")
-    thumbnails.flush(); expect(manager.thumbnailZoom < 1, "routed thumbnail gesture changes their size")
+    thumbnails.flush(); expect(manager.thumbnailColumns == 2, "routed thumbnail gesture changes their size")
     expect(abs(pdf.scaleFactor-exp(0.2)) < 0.001, "thumbnail gesture leaves PDF alone")
     expect(window.firstResponder === responder, "routing preserves first responder")
     expect(router.target(at: overPDF, frontWindow: front+100) == nil, "covered window receives no gesture")
@@ -2841,6 +3196,11 @@ private func checkDocumentWorkflows(root: URL) async throws {
     expect(ordered.page(at: 2)?.annotations.compactMap { $0.action as? PDFActionGoTo }.contains { $0.destination.page.map { ordered.index(for: $0) } == 0 } == true, "reordered links follow original target")
     manager.undoDocument(redo: false); coordinator.update(view)
     expect(item.document.page(at: 0)!.string!.contains("ONE"), "page order Undo restores original")
+    for (action,page) in [(RibbonAction.first,0),(.next,1),(.last,2),(.previous,1),(.first,0)] {
+        manager.perform(action)
+        try await Task.sleep(for: .milliseconds(70))
+        expect(item.pageIndex == page && view.currentPage === item.document.page(at: page),"navigation button \(action)")
+    }
     coordinator.checkCommand(.page(0),view: view); view.scaleFactor = 1.2; coordinator.checkCommand(.page(0),view: view)
     let a = coordinator.navigationLocation(view,item: item)!
     view.scaleFactor = 1.8; coordinator.checkCommand(.page(2),view: view)
@@ -5290,6 +5650,17 @@ private func checkSearchPanel(root: URL) async throws {
     expect(manager.searchMatches.isEmpty && manager.currentSearchSelection == nil,"no results clears selection target")
     manager.searchText = "alpha"; manager.runSearch(); manager.searchText = "поиск"; manager.runSearch(); try await finish()
     expect(manager.searchMatches.count == 2 && manager.searchMatches.allSatisfy { $0.page == 1 },"superseded query cannot publish stale matches")
+    manager.selectSearchMatch(1)
+    manager.replacementText = "тест"
+    await manager.replaceMatches?(false); try await finish()
+    expect(manager.searchMatches.count == 1 && manager.selected!.document.page(at: 1)!.string!.contains("Поиск тест"),"replace only second Cyrillic occurrence")
+    manager.searchText = "alpha"; manager.runSearch(); try await finish()
+    manager.replacementText = "beta"
+    await manager.replaceMatches?(true); try await finish()
+    expect(manager.searchMatches.isEmpty && manager.selected!.document.findString("beta",withOptions: []).count == 4,"replace all across pages")
+    manager.undoDocument(redo: false)
+    expect(manager.selected!.document.findString("alpha",withOptions: .caseInsensitive).count == 4,"undo entire batch")
+    manager.runSearch(); try await finish()
     manager.selected!.store.revision += 1; manager.invalidateStaleSearch()
     expect(manager.searchMatches.isEmpty && !manager.searchCompleted,"edits invalidate old page selections")
     manager.searchText = "alpha"; manager.runSearch(); manager.clearSearch(); await Task.yield()
@@ -5371,4 +5742,102 @@ private func checkAppDiagnostics(root: URL) throws {
     let mode = try FileManager.default.attributesOfItem(atPath: files[0].path)[.posixPermissions] as! NSNumber
     expect(mode.intValue & 0o077 == 0,"logs readable only by their user")
     print("PASS: local diagnostics, concurrent writes, size/count rotation, oversized writes, private permissions and session markers")
+}
+
+@MainActor
+private func checkExportFormats() throws {
+    let block = PDFOfficeText(text: "Тест <A> & B",bounds: CGRect(x: 12,y: 15,width: 100,height: 20),
+                              font: "Arial",size: 12)
+    let page = PDFOfficePage(width: 612,height: 792,blocks: [block])
+    for (format,entry) in [("word","word/document.xml"),("excel","xl/worksheets/sheet2.xml"),
+                           ("powerpoint","ppt/slides/slide2.xml")] {
+        let archive = try PDFOfficeExporter.create(pages: [page,page],format: format)
+        guard archive.starts(with: [0x50,0x4b,3,4]),
+              archive.range(of: Data(entry.utf8)) != nil,
+              archive.range(of: Data("Тест &lt;A&gt; &amp; B".utf8)) != nil else {
+            fatalError("Office export failed for \(format)")
+        }
+    }
+    for (input,name) in [("../dir/тест.pdf","тест.pdf"),("dir\\a:b\n.txt","ab.txt"),
+                         ("..","Attachment.bin"),("///","Attachment.bin")] {
+        guard PDFAttachmentExport.safeFilename(input) == name else { fatalError("Attachment filename") }
+    }
+}
+
+@MainActor
+private func benchmarkEditor(_ url: URL, root: URL) throws {
+    func timed<T>(_ name: String, _ action: () throws -> T) rethrows -> T {
+        let start = ProcessInfo.processInfo.systemUptime
+        defer {
+            let ms = (ProcessInfo.processInfo.systemUptime-start)*1000
+            FileHandle.standardError.write(Data(String(format:"TIMING %@ %.2f ms\n",name,ms).utf8))
+        }
+        return try action()
+    }
+    let copy = root.appendingPathComponent("sample.pdf")
+    try FileManager.default.copyItem(at: url,to: copy)
+    let manager = DocumentManager(recent: RecentPDFStore(defaults: UserDefaults(suiteName: "EditorBenchmark")!))
+    timed("open") { manager.open(copy) }
+    guard let item = manager.selected, let page = item.document.page(at: 0) else { throw CocoaError(.fileReadCorruptFile) }
+    let data = try timed("source") { try manager.serializedData(item) }
+    let blocks = try timed("text.blocks") { try PDFSourceSession.blocks(data: data,pageIndex: 0) }
+    if let block = blocks.max(by: { $0.snapshot.text.count < $1.snapshot.text.count }) {
+        let session = try timed("text.session") { try PDFSourceSession.editing(data: data,pageIndex: 0,point: block.point) }
+        _ = try timed("text.fonts") { try PDFSourceSession.documentFonts(data: data,pageIndex: 0) }
+        _ = try timed("text.preview") { try session.previewWithoutSelectedText() }
+    }
+    let view = PDFViewerView(frame: CGRect(x: 0,y: 0,width: 800,height: 600))
+    let c = PDFViewer.Coordinator(manager: manager)
+    c.attach(view); c.update(view)
+    for n in 0..<6 {
+        item.historyDate = .distantPast
+        timed("draw.\(n)") {
+            view.checkDraw(page: page,start: CGPoint(x: 40,y: 50+n),end: CGPoint(x: 180,y: 200+n),tool: n%2 == 0 ? .arrow : .line)
+            view.onAnnotationChanged?()
+        }
+    }
+    _ = try timed("serialize.after") { try manager.serializedData(item) }
+    let png = try timed("snapshot.png") { try PDFSnapshotRenderer.render(data: data,index: 0,region: page.bounds(for: .cropBox).insetBy(dx: 10,dy: 10),dpi: 96,transparent: false) }
+    _ = try timed("snapshot.preview") { try PDFSnapshotRenderer.preview(png) }
+}
+
+@MainActor
+private func checkDrawingMask(_ url: URL) throws {
+    let data = try Data(contentsOf: url)
+    let doc = PDFDocument(data: data)!, page = doc.page(at: 0)!
+    let blocks = try PDFSourceSession.blocks(data: data,pageIndex: 0)
+    guard let block = blocks.first(where: { $0.snapshot.text.contains("Теплоснабжение") && $0.snapshot.text.count > 100 }) else { fatalError("CAD block missing") }
+    let session = try PDFSourceSession.editing(data: data,pageIndex: 0,point: block.point)
+    let preview = PDFDocument(data: try session.previewWithoutSelectedText())!
+    let view = PDFView(frame: CGRect(x: 0,y: 0,width: 1050,height: 640))
+    let window = NSWindow(contentRect: view.frame,styleMask: [.titled],backing: .buffered,defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    window.contentView = view; view.document = doc
+    let inline = PDFInlineTextEditor(snapshot: session.snapshot,page: page,pdfView: view,model: PDFTextPropertiesModel(),previewPage: preview.page(at: 0))
+    let mask = view.subviews.compactMap { $0 as? PDFInlineTextEditor.OriginalTextMask }.first!
+    let word = (inline.editor.string as NSString).range(of: "Теплоснабжение")
+    inline.editor.setSelectedRange(word)
+    for scale: CGFloat in [1,1.72,0.75,3.74,1.72] {
+        view.scaleFactor = scale
+        view.go(to: mask.rect,on: page); view.layoutDocumentView(); inline.updateViewport()
+        precondition(!mask.isHidden && inline.editor.selectedRange() == word)
+        let t = mask.pageTransform()!
+        let center = CGPoint(x: mask.bounds.midX,y: mask.bounds.midY)
+        let expected = view.convert(view.convert(center,from: mask),to: page)
+        let actual = center.applying(t.inverted())
+        precondition(hypot(expected.x-actual.x,expected.y-actual.y)<0.1)
+        let bitmap = mask.bitmapImageRepForCachingDisplay(in: mask.bounds)!
+        mask.cacheDisplay(in: mask.bounds,to: bitmap)
+        var dark = 0
+        for y in stride(from: 0,to: bitmap.pixelsHigh,by: 3) {
+            for x in stride(from: 0,to: bitmap.pixelsWide,by: 3) {
+                if let c = bitmap.colorAt(x: x,y: y)?.usingColorSpace(.deviceRGB), c.redComponent < 0.75 { dark += 1 }
+            }
+        }
+        print("CAD mask zoom \(scale), dark samples \(dark)")
+        precondition(dark < bitmap.pixelsWide * bitmap.pixelsHigh / 2500,"Unexpected table behind CAD text")
+    }
+    inline.cancel()
+    print("PASS: CAD paragraph selection and rendered background across zoom levels")
 }
